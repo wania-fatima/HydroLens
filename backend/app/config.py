@@ -1,0 +1,53 @@
+"""Application settings, loaded from environment variables / backend/.env.
+
+Every limit that the SRS fixes (token lifetimes, upload size, Guest quota,
+resize target) lives here so it is defined in exactly one place.
+"""
+from functools import lru_cache
+from pathlib import Path
+
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+BACKEND_DIR = Path(__file__).resolve().parent.parent
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(env_file=BACKEND_DIR / ".env", extra="ignore")
+
+    app_name: str = "HydroLens API"
+    api_prefix: str = "/api/v1"
+
+    # Database (PostgreSQL in production; sqlite:/// works for local checks/tests)
+    database_url: str = "sqlite:///./hydrolens_dev.db"
+
+    # Auth (FR1.2, FR1.6)
+    jwt_secret: str = "change-me"
+    jwt_algorithm: str = "HS256"
+    access_token_minutes: int = 15
+    refresh_token_days: int = 7
+
+    # Upload rules (FR3.1, FR3.5, FR3.6, FR3.9)
+    max_upload_mb: int = 10
+    allowed_mime_types: tuple[str, ...] = ("image/jpeg", "image/png")
+    process_max_side: int = 1024
+    thumbnail_size: int = 256
+    guest_uploads_per_hour: int = 10
+
+    # Storage for originals, enhanced outputs and thumbnails
+    storage_dir: Path = BACKEND_DIR / "storage"
+
+    # Model serving: "stub" (no model, Phase 0), "baseline" (FUnIE-GAN + YOLOv8), "unimamba"
+    model_backend: str = "stub"
+    model_checkpoint: str | None = None
+    model_device: str = "cpu"
+
+    cors_origins: list[str] = ["http://localhost:5173", "http://localhost:3000"]
+
+    @property
+    def max_upload_bytes(self) -> int:
+        return self.max_upload_mb * 1024 * 1024
+
+
+@lru_cache
+def get_settings() -> Settings:
+    return Settings()

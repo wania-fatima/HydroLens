@@ -17,3 +17,9 @@ node_modules/
 build/
 dist/
 .env.local
+# Runtime data
+backend/storage/
+*.db
+ml/runs/
+ml/checkpoints/
+frontend/node_modules/

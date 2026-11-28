@@ -1,0 +1,4 @@
+# Extra packages for GPU training on Colab (Linux + CUDA only, do not install on Windows)
+-r requirements.txt
+mamba-ssm
+causal-conv1d

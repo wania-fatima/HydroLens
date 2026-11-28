@@ -1,0 +1,32 @@
+# Run from the repo root:  docker compose -f docker/docker-compose.yml --env-file backend/.env up --build
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-hydrolens}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-hydrolens}
+      POSTGRES_DB: ${POSTGRES_DB:-hydrolens_db}
+    volumes: [pgdata:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-hydrolens}"]
+      interval: 5s
+      retries: 10
+
+  backend:
+    build: { context: .., dockerfile: docker/backend.Dockerfile }
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-hydrolens}:${POSTGRES_PASSWORD:-hydrolens}@db:5432/${POSTGRES_DB:-hydrolens_db}
+      JWT_SECRET: ${JWT_SECRET:?set JWT_SECRET in backend/.env}
+      MODEL_BACKEND: ${MODEL_BACKEND:-stub}
+    volumes: [storage:/app/storage]
+    depends_on: { db: { condition: service_healthy } }
+    ports: ["8000:8000"]
+
+  frontend:
+    build: { context: .., dockerfile: docker/frontend.Dockerfile }
+    depends_on: [backend]
+    ports: ["3000:80"]
+
+volumes:
+  pgdata:
+  storage:
