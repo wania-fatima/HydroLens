@@ -1,4 +1,5 @@
-# Extra packages for GPU training on Colab (Linux + CUDA only, do not install on Windows)
+# Extra packages for GPU training on Colab.
 -r requirements.txt
-mamba-ssm
-causal-conv1d
+# mamba-ssm / causal-conv1d are optional: hydrolens_ml.models.backbone.mamba is a pure-PyTorch
+# Mamba that runs everywhere. Install them only if a prebuilt wheel exists for Colab's
+# Python/PyTorch/CUDA (make_mamba() then uses the faster kernels automatically).
