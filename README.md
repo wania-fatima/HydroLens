@@ -47,9 +47,25 @@ Datasets go in `ml/data/raw/` (`uieb/raw-890`, `uieb/reference-890`, `urpc2020/{
 
 ## Training (GPU)
 
-This laptop has no NVIDIA GPU, and `mamba-ssm` needs Linux + CUDA. Train on Google Colab with
-`ml/notebooks/00_colab_setup.ipynb`. Code comes from this repo, data from `MyDrive/hydrolens/raw.zip`,
-and checkpoints are saved to Drive. Put trained weights back in `ml/checkpoints/` to serve them.
+This laptop has no NVIDIA GPU, so training runs on Google Colab (T4). Code comes from this repo, data
+from `MyDrive/hydrolens/raw.zip`, and every run saves to `MyDrive/hydrolens/runs/` and resumes after a
+disconnect. Mamba is implemented in pure PyTorch (`hydrolens_ml/models/backbone/mamba.py`), so
+`mamba-ssm` is optional. Put trained weights back in `ml/checkpoints/` to serve them.
+
+| Notebook | Purpose |
+|---|---|
+| `ml/notebooks/00_colab_setup.ipynb` | Environment + data check |
+| `ml/notebooks/01_baselines.ipynb` | Phase 1: FUnIE-GAN and YOLOv8 baselines, test-set scores |
+
+Evaluation protocol (same for every model, so results are comparable):
+
+| Task | Train | Model selection | Test (reported) | Metrics |
+|---|---|---|---|---|
+| Enhancement | EUVP paired + UIEB train (720) | UIEB val (80) | UIEB test (90) | PSNR, SSIM, UIQM, UCIQE |
+| Detection | URPC2020 train (5,543) | URPC2020 valid (1,200) | URPC2020 test (800) | P, R, mAP@0.5, mAP@0.5:0.95, per-class AP |
+
+Scripts (run from `ml/`): `scripts.train_funie`, `scripts.eval_enhancement`, `scripts.train_yolo`,
+`scripts.eval_detection` (YOLO alone vs FUnIE-GAN → YOLO cascade). Metrics live in `hydrolens_ml/metrics.py`.
 
 ## Docker
 
