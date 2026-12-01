@@ -317,6 +317,16 @@ To be implemented with M6 (History).
 | Highlight a detection | Hover or click a list item or a box: that box gets thicker, others dim; each box has a hover tooltip "Species NN% confidence" (`components/DetectionOverlay.jsx`) |
 | Guest data deleted after 24 h (SEC-7) | `worker.cleanup_guest_data()` runs every 10 min in the worker thread: deletes Guest images, results, files and empty batches older than `GUEST_RETENTION_HOURS` (24); Researcher data untouched; queued/processing images wait until done |
 
+### User acceptance check (2026-12-01)
+The user tested **Upload, Compare and Download (PNG/JSON)** in the browser: all passed ✅.
+
+### Sign-in hero picture replaced (2026-12-01, user request)
+The SVG drawing looked off, so it was replaced with the user's own photo (`Desktop/hero.png`, converted to
+`frontend/src/assets/hero.webp`, 183 KB) and animated in pure CSS (`components/HeroScene.jsx`): slow Ken Burns
+drift (28 s), shimmering light rays, moving caustic light, 10 rising bubbles and a soft vignette. All motion
+stops for users who prefer reduced motion. The old `OceanArt.jsx` was removed. Verified with headless-Chrome
+screenshots taken 9 s apart.
+
 ### M4: Batch Processing Manager ✅ (2026-12-01): Module 4, FR4.1–FR4.6
 Backend `routers/batches.py`: `POST /batches` (name), images uploaded with `batch_id`, `POST /batches/{id}/start`
 (queues all uploaded images with one timestamp, so the queue orders them by id = submission order),

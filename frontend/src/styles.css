@@ -111,12 +111,58 @@ a { color: var(--accent); }
 .hero-points li { display: flex; align-items: center; gap: 12px; }
 .hero-points li::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 8px var(--accent); }
 .hero-art { border-radius: var(--radius); overflow: hidden; border: 1px solid var(--line); box-shadow: 0 20px 50px rgb(0 0 0 / .45); }
-.ocean-art { display: block; width: 100%; height: auto; }
-.oa-rays { animation: shimmer 6s ease-in-out infinite alternate; transform-origin: 240px 0; }
-.oa-bubbles { animation: rise 7s linear infinite; }
-@keyframes shimmer { from { opacity: .55; transform: skewX(-3deg); } to { opacity: 1; transform: skewX(3deg); } }
-@keyframes rise { from { transform: translateY(0); opacity: 1; } to { transform: translateY(-120px); opacity: 0; } }
-@media (prefers-reduced-motion: reduce) { .oa-rays, .oa-bubbles { animation: none; } }
+/* animated hero photo (components/HeroScene.jsx) */
+.hero-scene { position: relative; aspect-ratio: 4 / 3; overflow: hidden; background: #06213d; isolation: isolate; }
+.hs-photo {
+  position: absolute; inset: -6%; width: 112%; height: 112%; object-fit: cover; object-position: 50% 35%;
+  animation: kenburns 28s ease-in-out infinite alternate; will-change: transform;
+}
+@keyframes kenburns {
+  0%   { transform: scale(1) translate(0, 0); }
+  50%  { transform: scale(1.06) translate(-1.5%, 1%); }
+  100% { transform: scale(1.1) translate(1.5%, -1%); }
+}
+.hs-rays {
+  position: absolute; inset: -20% -10% 0; mix-blend-mode: screen; opacity: .55; transform-origin: 50% 0;
+  background:
+    linear-gradient(100deg, transparent 38%, rgb(255 248 220 / .35) 42%, transparent 46%),
+    linear-gradient(80deg, transparent 50%, rgb(255 248 220 / .28) 53%, transparent 57%),
+    linear-gradient(95deg, transparent 58%, rgb(255 248 220 / .22) 61%, transparent 64%);
+  -webkit-mask-image: linear-gradient(to bottom, #000 0%, transparent 85%);
+  mask-image: linear-gradient(to bottom, #000 0%, transparent 85%);
+  animation: rays 7s ease-in-out infinite alternate;
+}
+@keyframes rays {
+  from { transform: skewX(-4deg) translateX(-2%); opacity: .35; }
+  to   { transform: skewX(4deg) translateX(2%); opacity: .7; }
+}
+.hs-caustics {
+  position: absolute; inset: 0; mix-blend-mode: soft-light; opacity: .5;
+  background:
+    radial-gradient(40% 25% at 30% 20%, rgb(180 240 255 / .55), transparent 70%),
+    radial-gradient(35% 22% at 70% 35%, rgb(180 240 255 / .45), transparent 70%),
+    radial-gradient(30% 20% at 50% 60%, rgb(180 240 255 / .35), transparent 70%);
+  background-size: 200% 200%;
+  animation: caustics 12s ease-in-out infinite alternate;
+}
+@keyframes caustics { from { background-position: 0% 0%; } to { background-position: 100% 60%; } }
+.hs-bubbles span {
+  position: absolute; bottom: -12px; border-radius: 50%;
+  border: 1px solid rgb(220 250 255 / .8); background: rgb(220 250 255 / .15);
+  box-shadow: inset -1px -1px 2px rgb(255 255 255 / .5);
+  animation-name: bubble; animation-timing-function: ease-in; animation-iteration-count: infinite;
+}
+@keyframes bubble {
+  0%   { transform: translate(0, 0); opacity: 0; }
+  10%  { opacity: .9; }
+  50%  { transform: translate(6px, -48vh); }
+  100% { transform: translate(-4px, -90vh); opacity: 0; }
+}
+.hs-vignette { position: absolute; inset: 0; box-shadow: inset 0 0 80px rgb(4 10 20 / .65); pointer-events: none; }
+@media (prefers-reduced-motion: reduce) {
+  .hs-photo, .hs-rays, .hs-caustics { animation: none; }
+  .hs-bubbles { display: none; }
+}
 .auth-cards { display: grid; grid-template-columns: 1fr 1fr; gap: 22px; align-items: start; }
 .auth-card {
   display: flex; flex-direction: column; gap: 0; border-color: var(--line-glow);

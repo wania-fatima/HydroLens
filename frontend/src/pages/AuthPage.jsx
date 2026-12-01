@@ -4,7 +4,7 @@ import { useState } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
 import { auth } from "../api.js";
 import Logo from "../components/Logo.jsx";
-import OceanArt from "../components/OceanArt.jsx";
+import HeroScene from "../components/HeroScene.jsx";
 import { passwordStrength } from "../passwordStrength.js";
 
 // Same rules as the server (backend/app/schemas/auth.py), checked here first for instant feedback.
@@ -173,7 +173,7 @@ export default function AuthPage() {
           <li>Species detection</li>
           <li>Unified model architecture</li>
         </ul>
-        <div className="hero-art"><OceanArt /></div>
+        <div className="hero-art"><HeroScene /></div>
       </section>
       <div className="auth-cards">
         <SignInCard onDone={done} />
