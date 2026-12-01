@@ -120,6 +120,75 @@ export async function api(path, { auth = true, ...opts } = {}) {
   }
 }
 
+// ---------------------------------------------------------------- Module 2: upload with progress
+/**
+ * Upload one image. fetch() cannot report upload progress, so this uses XMLHttpRequest (FR3.7).
+ * Returns {promise, abort}. onProgress gets {loaded, total, percent, secondsLeft}.
+ */
+export function uploadImage(file, onProgress) {
+  let xhr;
+  let aborted = false;
+  const send = (token) =>
+    new Promise((resolve, reject) => {
+      xhr = new XMLHttpRequest();
+      xhr.open("POST", `${BASE}/images`);
+      if (token) xhr.setRequestHeader("Authorization", `Bearer ${token}`);
+      const t0 = performance.now();
+      xhr.upload.onprogress = (e) => {
+        if (!e.lengthComputable) return;
+        const elapsed = (performance.now() - t0) / 1000;
+        const rate = e.loaded / Math.max(elapsed, 0.05);
+        onProgress?.({
+          loaded: e.loaded,
+          total: e.total,
+          percent: Math.round((e.loaded / e.total) * 100),
+          secondsLeft: rate > 0 ? Math.max(0, Math.ceil((e.total - e.loaded) / rate)) : null,
+        });
+      };
+      xhr.onload = () => {
+        let data = null;
+        try {
+          data = JSON.parse(xhr.responseText);
+        } catch {
+          /* empty body */
+        }
+        if (xhr.status >= 200 && xhr.status < 300) resolve(data);
+        else reject(new ApiError(data?.detail || `Upload failed (error ${xhr.status}). Please try again.`, xhr.status));
+      };
+      xhr.onerror = () => reject(new ApiError("Network error. Check your connection and try again.", 0));
+      xhr.onabort = () => reject(new ApiError("Upload cancelled.", -1));
+      const form = new FormData();
+      form.append("file", file);
+      xhr.send(form);
+    });
+
+  const promise = send(state.session?.access_token).catch(async (e) => {
+    if (e.status !== 401 || aborted || state.session?.role !== "researcher") throw e;
+    const s = await refreshSession(); // access token expired mid-session: renew once and retry
+    return send(s.access_token);
+  });
+  return {
+    promise,
+    abort: () => {
+      aborted = true;
+      xhr?.abort();
+    },
+  };
+}
+
+/** Image endpoints need the Bearer token, which <img src> cannot send: fetch as a blob URL. */
+export async function fetchImageUrl(path) {
+  const get = (token) =>
+    fetch(path, { headers: token ? { Authorization: `Bearer ${token}` } : {}, credentials: "same-origin" });
+  let res = await get(state.session?.access_token);
+  if (res.status === 401 && state.session?.role === "researcher") {
+    const s = await refreshSession();
+    res = await get(s.access_token);
+  }
+  if (!res.ok) throw new ApiError("Could not load the image.", res.status);
+  return URL.createObjectURL(await res.blob());
+}
+
 // ---------------------------------------------------------------- Module 1 actions
 export const auth = {
   register: (email, username, password) =>

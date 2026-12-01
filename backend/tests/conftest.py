@@ -7,6 +7,8 @@ import pytest
 # Tests always run against a throwaway SQLite DB, never the real PostgreSQL.
 os.environ["DATABASE_URL"] = "sqlite:///./test_hydrolens.db"
 os.environ["JWT_SECRET"] = "test-secret-not-for-production"
+os.environ["START_WORKER"] = "false"  # tests drive the queue with worker.process_next()
+os.environ["STORAGE_DIR"] = str(Path(__file__).resolve().parent / ".test_storage")
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 
@@ -18,6 +20,9 @@ def fresh_db():
 
     from app.routers.auth import account_limiter, ip_limiter
 
+    import shutil
+
+    shutil.rmtree(os.environ["STORAGE_DIR"], ignore_errors=True)
     Base.metadata.drop_all(engine)
     Base.metadata.create_all(engine)
     account_limiter.clear()

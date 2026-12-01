@@ -16,11 +16,13 @@ session (newest entries at the bottom of each phase; the **Current status** box 
 | Phase 0: foundation | ✅ Done |
 | Phase 1: baselines | 🟡 FUnIE-GAN trained and scored ✅; **YOLOv8 training running on Colab** (step 3) |
 | Results tables (Phase 1) | Enhancement ✅ filled in below; detection ⏳ after step 4 |
-| Web app | **M1 (sign-in) done** ✅; runs in Docker with a placeholder model (`stub-grayworld-0.1`) |
+| Web app | **M1 ✅ (+4 upgrades), M3 ✅, M2 core ✅**, mockup theme ✅; placeholder model (`stub-grayworld-0.1`) |
+| Tests / CI | 43 backend + 22 frontend + 5 ML tests; **GitHub Actions CI passing** ✅ |
+| Committee question (history retention) | Answered in `docs/data_retention.md` ✅ |
 
-**Next action (user):** let YOLOv8 finish (step 3), run step 4, send screenshots of the step 4 table
-and the YOLO training curves. Try the new sign-in screen at http://localhost:3000.
-**Next action (Claude):** M3 (upload + validation) and the UniMamba design; record YOLO results when they arrive.
+**Next action (user):** let YOLOv8 finish, run step 4, send the step 4 table and YOLO curves. Try
+upload → process → result at http://localhost:3000. Take the retention answer to the committee.
+**Next action (Claude):** M4 batch processing, M5 comparison viewer, M7 export; UniMamba design.
 
 ---
 
@@ -32,7 +34,7 @@ and the YOLO training curves. Try the new sign-in screen at http://localhost:300
 | 1 | Two-stage baseline: FUnIE-GAN + YOLOv8, fixed evaluation protocol | FE-3b.5, BO-9 | 🟡 |
 | 2 | UniMamba model: shared VMamba-style backbone (2D selective scan) + enhancement decoder + FPN detection head, partial-supervision multi-task training | Module 3/3a/3b, BO-1–BO-4 | ⏳ |
 | 3 | Evaluation: UniMamba vs baseline (accuracy, params, FPS), ablations, failure cases | Module 8, BO-7, BO-9–BO-11 | ⏳ |
-| 4 | Web platform: auth + roles (M1), upload (M3), dashboard (M2), batch queue (M4), comparison viewer (M5), history (M6), export (M7) | Modules 1, 2, 4–7, FR1–FR7 | 🟡 M1 done |
+| 4 | Web platform: auth + roles (M1), upload (M3), dashboard (M2), batch queue (M4), comparison viewer (M5), history (M6), export (M7) | Modules 1, 2, 4–7, FR1–FR7 | 🟡 M1, M3, M2-core done |
 | 5 | Non-functional checks (REL, USE, PER, SEC, POR), deployment guide, report, viva | Ch. 2.3 | ⏳ |
 
 Phase 1b (serving FUnIE-GAN + YOLOv8 in the web app) was **dropped**: SRS SI-5 says Ultralytics YOLO is
@@ -238,6 +240,75 @@ refresh-after-logout (401), guest.
 
 **Design note for M3 (SEC-5):** a Guest can get a new guest id by clicking "Continue as Guest" again, so the
 10-uploads-per-hour limit must also be counted **per IP address** on the server, not only per guest id.
+(Done in M3, see below.)
+
+### M1 upgrades ("level-ups" approved by the user, 2026-12-01)
+| Upgrade | How | Why it matters |
+|---|---|---|
+| 1. Password-guessing protection | `app/ratelimit.py`: 5 failures per account or 20 per IP within 15 min → locked 5 min, HTTP 429 + `Retry-After` | Stops brute-force attacks; easy to demo |
+| 2. Safer token storage | Refresh token in an **httpOnly, SameSite=Strict cookie** limited to `/api/v1/auth`; access token only in memory; page reload silently renews via the cookie; guests keep their token for the tab only | A malicious script (XSS) cannot steal a long-lived token |
+| 3. Better sign-in UX | Show/hide password button; live 5-level strength meter (`passwordStrength.js`) | Fewer typos and weak passwords |
+| 4. Continuous integration | `.github/workflows/ci.yml` runs backend, frontend and ML tests on every push; CI badge in README | Proof the project works, on every change. **First run passed** (commit `d1c6243`) |
+
+Supporting changes: nginx forwards the real client IP (`X-Forwarded-For`) and uvicorn trusts it
+(`--proxy-headers`); the backend port is bound to `127.0.0.1` so nobody can bypass nginx and fake their IP.
+Frontend tests: Vitest + React Testing Library (`frontend/src/test/`). ML unit tests: `ml/tests/test_models.py`
+(scan matches reference, Mamba is causal, FUnIE-GAN size 7.02M, metrics behave).
+
+### Mockup theme (2026-12-01)
+Dark ocean palette (navy `#0a0f1a`, cards `#151c2b`, cyan accent `#22d3ee`), the **droplet logo**
+(`components/Logo.jsx`, also the browser-tab icon), lucide line icons in the sidebar, and M1 rebuilt to match
+the mockup: "Marine Vision **Redefined.**" hero, Sign In card with Continue as Guest, Create Account card.
+The hero picture is an animated SVG drawing (`components/OceanArt.jsx`), so no licensed photo is needed;
+animation turns off for users who prefer reduced motion. Verified with a headless-Chrome screenshot.
+
+### M3: Image Upload and Validation ✅ (2026-12-01): Module 2, FR3.1–FR3.12
+**Flow:** choose/drop a file → browser checks it → upload with progress bar → "Process Image" →
+Queued (with position) → Processing → the result dashboard opens automatically.
+
+**Backend**
+| File | What it does |
+|---|---|
+| `app/imaging.py` | Checks the real file signature (magic bytes), that it matches the declared type, that Pillow can decode it, size ≤ 10 MB, sides ≥ 32 px, ≤ 50 MP (decompression-bomb guard). Preprocess: EXIF rotation, RGB, shrink longest side to 1024 (smaller images untouched, LI-4), 256 px thumbnail |
+| `app/storage.py` | All file access in one place (originals, processed, thumbnails, enhanced); refuses paths outside the storage folder. Swappable for S3 later |
+| `app/worker.py` | FIFO queue in the database; one background thread, one image at a time (LI-8); a failure marks that image Failed and moves on (REL-2) and is logged with time + image id (REL-4); images interrupted by a restart are re-queued |
+| `app/routers/images.py` | `POST /images`, `POST /images/{id}/process`, `GET /images/{id}`, `DELETE /images/{id}`, `GET /images/{id}/{original,enhanced,thumbnail}`, `GET /uploads/quota` |
+| Migration `7c1e2a9d4b10` | `images.client_ip` for the per-IP Guest limit |
+
+| Requirement | How it is met |
+|---|---|
+| FR3.3 browser checks | Type + extension, size, empty file, real dimensions; dismissible error banner naming the file and the reason |
+| FR3.4 / SEC-3 server checks | Magic bytes must match the declared MIME type, e.g. a PNG renamed to .jpg is rejected |
+| FR3.5 / FR3.6 | 1024 px processed JPEG + 256 px thumbnail |
+| FR3.7 progress | XMLHttpRequest upload progress: percent and seconds remaining |
+| FR3.8 cancel | Abort during upload, or delete before processing; a cancelled upload frees its Guest slot |
+| FR3.9 / SEC-5 guest limit | 10 per hour counted per guest session **and** per IP; notice shows "N of 10 left, resets in M min"; 429 + `Retry-After` |
+| FR3.10 / FR3.12 | REST endpoints; model runs once per image; result screen opens when done |
+| FR3.11 statuses | Uploading → Ready → Queued (position) → Processing → Completed / Failed (with Retry) |
+| SEC-1 privacy | Every image endpoint checks the owner; anyone else gets 404 |
+
+### M2: Processing Result Dashboard (core) ✅ (2026-12-01): FR2.1–FR2.9
+`pages/ResultPage.jsx`: summary cards (processing time, detections, average confidence, FR2.6), enhanced
+image with colour-coded boxes and "Species NN%" labels drawn as SVG in image pixel space (FR2.4, FR2.5,
+UI-4, UI-6), detection list sorted by confidence (FR2.2), "No marine species detected." empty state (FR2.7),
+Compare and Export buttons (FR2.8, FR2.9) leading to M5/M7 (next). Images are fetched with the auth
+token and shown as blob URLs (an `<img>` tag cannot send the token).
+
+**Tests:** `backend/tests/test_images.py` (18 tests: resizing, thumbnails, 5 kinds of invalid file, FIFO order,
+contract-shaped detections, failure isolation, restart recovery, cancel, privacy, guest limit incl. new-session
+bypass, researcher unlimited). Frontend: `upload.test.jsx` (file checks, overlay colours and labels).
+**End-to-end through Docker:** a real UIEB image (800×450) uploaded as a Guest → queued (position 1) →
+processed in 47 ms (stub) → enhanced PNG downloaded; another guest gets 404; quota shows 9 of 10 left.
+
+### Committee question: how long is a Researcher's history kept? (2026-12-01)
+Full answer: **`docs/data_retention.md`**. Summary: keep history **5 years by default (configurable)** using
+three tiers. (1) Record + thumbnail kept for the whole period (~20 KB per image). (2) The 1024 px input kept
+for the whole period (~250 KB), so any result can be rebuilt. (3) Large files kept short-term (enhanced PNG
+90 days, original upload 30 days), and old enhanced images are **regenerated on demand** with the recorded
+model version. A heavy user (20 images/day for 5 years) needs ~10 GB instead of ~180 GB. Plus: daily clean-up
+job, per-user quota with an 80% warning, export/delete by the user, Guest data deleted after 24 h, nightly
+backups, and S3 lifecycle tiers for cloud deployment. Proposed SRS additions: FR6.4–FR6.6, REL-5, SEC-7.
+To be implemented with M6 (History).
 
 ---
 

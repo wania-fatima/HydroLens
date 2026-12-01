@@ -4,6 +4,8 @@ import { api } from "./api.js";
 import Layout from "./components/Layout.jsx";
 import { SPECIES_COLORS } from "./constants.js";
 import AuthPage from "./pages/AuthPage.jsx";
+import ResultPage from "./pages/ResultPage.jsx";
+import UploadPage from "./pages/UploadPage.jsx";
 import { Lock } from "lucide-react";
 import { Droplet } from "./components/Logo.jsx";
 import { useAuthState, useSession } from "./session.js";
@@ -102,7 +104,10 @@ export default function App() {
       <Route path="/login" element={session && session.role !== "guest" ? <Navigate to="/" replace /> : <AuthPage />} />
       <Route element={<RequireSession><Layout /></RequireSession>}>
         <Route index element={<Dashboard />} />
-        <Route path="upload" element={<ComingSoon title="Upload" module="Module 2 (M3)" />} />
+        <Route path="upload" element={<UploadPage />} />
+        <Route path="results/:id" element={<ResultPage />} />
+        <Route path="results/:id/compare" element={<ComingSoon title="Compare" module="Module 5 (M5)" />} />
+        <Route path="results/:id/export" element={<ComingSoon title="Export" module="Module 6 (M7)" />} />
         <Route path="batch" element={<ComingSoon title="Batch Processing" module="Module 4 (M4)" />} />
         <Route path="history" element={<History />} />
         <Route path="support" element={<ComingSoon title="Support" module="a later phase" />} />

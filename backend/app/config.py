@@ -44,6 +44,9 @@ class Settings(BaseSettings):
     thumbnail_size: int = 256
     guest_uploads_per_hour: int = 10
 
+    # Background processing thread (tests switch it off and call worker.process_next() directly)
+    start_worker: bool = True
+
     # Storage for originals, enhanced outputs and thumbnails
     storage_dir: Path = BACKEND_DIR / "storage"
 

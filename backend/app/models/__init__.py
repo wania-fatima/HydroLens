@@ -27,7 +27,8 @@ class Role:
 
 
 class ImageStatus:
-    UPLOADING = "uploading"
+    UPLOADING = "uploading"  # client-side only (progress bar); the server never stores it
+    UPLOADED = "uploaded"  # validated and stored, waiting for "Process Image"
     QUEUED = "queued"
     PROCESSING = "processing"
     COMPLETED = "completed"
@@ -77,6 +78,7 @@ class Image(Base):
     # Exactly one of user_id / guest_id is set.
     user_id: Mapped[int | None] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
     guest_id: Mapped[str | None] = mapped_column(String(64), index=True)
+    client_ip: Mapped[str | None] = mapped_column(String(45), index=True)  # Guest limit per IP (SEC-5)
     batch_id: Mapped[int | None] = mapped_column(ForeignKey("batches.id", ondelete="SET NULL"), index=True)
 
     original_filename: Mapped[str] = mapped_column(String(255))
