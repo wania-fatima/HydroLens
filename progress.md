@@ -14,29 +14,48 @@ session (newest entries at the bottom of each phase; the **Current status** box 
 | Item | State |
 |---|---|
 | Phase 0: foundation | ✅ Done |
-| Phase 1: baselines | 🟡 Code done and tested; **training running on Colab** (user reports step 3, YOLOv8, in progress) |
-| Results tables (Phase 1) | ⏳ Waiting for Colab runs to finish |
+| Phase 1: baselines | 🟡 FUnIE-GAN trained and scored ✅; **YOLOv8 training running on Colab** (step 3) |
+| Results tables (Phase 1) | Enhancement ✅ filled in below; detection ⏳ after step 4 |
 | Web app | Runs in Docker with a placeholder model (`stub-grayworld-0.1`) |
 
-**Next action (user):** finish `01_baselines.ipynb` steps 3–4 on Colab, then send screenshots of the
-Step 2 and Step 4 results tables.
-**Next action (Claude):** record results here, then connect the baseline models to the backend.
+**Next action (user):** let YOLOv8 finish (step 3), run step 4, send screenshots of the step 4 table
+and the YOLO training curves.
+**Next action (Claude):** while YOLO trains, start the web modules (M1 auth first) and the UniMamba
+design; record YOLO results when they arrive.
 
 ---
 
-## Roadmap
+## Roadmap (mapped to the SRS: `FYP FINAL DOCXS/HydroLens_SRS_Chapter1-2 1.docx`)
 
-| Phase | Goal | Status |
-|---|---|---|
-| 0 | Foundation: backend, database, frontend shell, Docker, datasets, Colab GPU setup | ✅ |
-| 1 | Baselines: FUnIE-GAN (enhancement) + YOLOv8 (detection), fixed evaluation protocol, results tables | 🟡 |
-| 1b | Serve baselines in the web app (`BaselinePredictor`), so uploads show real output | ⏳ next |
-| 2 | UniMamba: one Mamba-based network doing enhancement + detection together | ⏳ |
-| 3 | Experiments: UniMamba vs baselines, ablations, speed | ⏳ |
-| 4 | Full web platform: auth, uploads, history, results pages, export | ⏳ |
-| 5 | Report, deployment, viva preparation | ⏳ |
+| Phase | Goal | SRS items | Status |
+|---|---|---|---|
+| 0 | Foundation: backend, database, frontend shell, Docker, datasets, Colab GPU | SI-1–SI-4, POR-1 | ✅ |
+| 1 | Two-stage baseline: FUnIE-GAN + YOLOv8, fixed evaluation protocol | FE-3b.5, BO-9 | 🟡 |
+| 2 | UniMamba model: shared VMamba-style backbone (2D selective scan) + enhancement decoder + FPN detection head, partial-supervision multi-task training | Module 3/3a/3b, BO-1–BO-4 | ⏳ |
+| 3 | Evaluation: UniMamba vs baseline (accuracy, params, FPS), ablations, failure cases | Module 8, BO-7, BO-9–BO-11 | ⏳ |
+| 4 | Web platform: auth + roles (M1), upload (M3), dashboard (M2), batch queue (M4), comparison viewer (M5), history (M6), export (M7) | Modules 1, 2, 4–7, FR1–FR7 | ⏳ (can run in parallel with GPU training) |
+| 5 | Non-functional checks (REL, USE, PER, SEC, POR), deployment guide, report, viva | Ch. 2.3 | ⏳ |
 
-Phases 2–5 are a working plan. They will be checked against the SRS document and adjusted.
+Phase 1b (serving FUnIE-GAN + YOLOv8 in the web app) was **dropped**: SRS SI-5 says Ultralytics YOLO is
+used only for evaluation, not at runtime. The web app keeps the stub model until UniMamba is ready.
+
+### SRS targets vs. where we are
+| Target | SRS | Current best | Gap |
+|---|---|---|---|
+| Enhancement PSNR / SSIM, UIEB test | ≥ 26 dB / ≥ 0.85 (BO-2, PER-1) | 18.21 dB / 0.775 (FUnIE-GAN) | large: see risks |
+| Detection mAP@0.5, URPC2020 test | ≥ 78% (BO-3, PER-2) | ⏳ YOLOv8s training | – |
+| Parameters / speed | < 12M params, > 65 FPS on T4 (BO-4, PER-3) | baseline = 7.02M + ~11.1M ≈ 18.2M | speed not measured yet |
+| Beat the two-stage baseline on all of the above | PER-4, BO-7 | – | Phase 3 |
+
+### Risks to raise with the supervisor early
+1. **26 dB PSNR is very ambitious.** The SRS compares with DGNet (25.62 dB) and MuLA-GAN (25.59 dB), which are
+   enhancement-only models. UniMamba shares its backbone with detection, and the SRS itself (1.3) says the two
+   tasks can conflict. A realistic plan: aim high, but report honestly against the baseline (PER-4), which is
+   the comparison the project actually depends on.
+2. **65 FPS with Mamba on a T4.** Our pure-PyTorch scan is slower than the official CUDA kernels. UniMamba must
+   use Mamba only at low resolutions (short sequences) and measure FPS early, not at the end.
+3. **Data mix.** EUVP is 94% of the current enhancement training data, but the test set is UIEB. UniMamba (and a
+   fairer FUnIE-GAN rerun) should oversample or fine-tune on UIEB-train.
 
 ---
 
@@ -128,17 +147,34 @@ models in a row**: an enhancement network, then a detector. Phase 1 builds exact
 | `No module named 'scripts'` and `name 'RUNS' is not defined` (2026-11-29) | Setup cell had not run in that session. Every step cell now checks this and gives a clear message (commit `2b7399f`) |
 
 ### Results
-⏳ Pending. Fill in from the Colab output.
 
-**Enhancement: UIEB test (90 images, 256×256)**
+#### FUnIE-GAN training (Colab T4, finished by 2026-12-01)
+- 40 epochs × ~3.7 min ≈ **2.5 hours**; 759 iterations per epoch (12,155 pairs, batch 16).
+- Best val PSNR **18.57 dB** (UIEB val); this checkpoint is `best.pt`.
+- Val PSNR jumps by ±0.7 dB between epochs (16.0–17.8 over epochs 30–39), typical GAN instability, which
+  is why the best epoch is picked on val, never on test.
+- Losses at epoch 39: G 2.108 (adv 0.415, L1 0.147, VGG 0.221), D 0.215: stable, no collapse.
+
+**Enhancement: UIEB test (90 images, 256×256)** ✅ (2026-12-01)
 
 | Method | PSNR (dB) | SSIM | UIQM | UCIQE |
 |---|---|---|---|---|
-| raw_input | | | | |
-| grayworld | | | | |
-| funie_gan | | | | |
+| raw_input (no enhancement) | 16.94 | 0.7614 | 2.699 | 0.3452 |
+| grayworld (classical, no learning) | **18.63** | **0.8066** | 2.611 | **0.3990** |
+| funie_gan | 18.21 | 0.7750 | **3.252** | 0.3964 |
 
-**Detection: URPC2020 test (800 images, 640 px)**
+**What this shows (for the report):**
+- FUnIE-GAN improves on the raw image in every metric (+1.27 dB PSNR, +0.55 UIQM).
+- FUnIE-GAN has by far the best **UIQM** (3.25): its images are the most colourful and contrasty.
+- But a simple gray-world colour fix scores **higher PSNR and SSIM** than FUnIE-GAN. Likely reasons:
+  (a) 94% of FUnIE's training pairs are EUVP, whose targets look different from UIEB's references;
+  (b) visible **checkerboard / grid artefacts** in some outputs (transposed convolutions + GAN loss),
+  which SSIM penalises. Both are known FUnIE-GAN weaknesses and motivate UniMamba's design
+  (UIEB-focused training, upsample+conv decoder, SSIM in the loss as FE-3a.3 requires).
+- A useful honest point: the two-stage baseline's enhancement stage is *weak on fidelity*, so the
+  comparison UniMamba must win (PER-4) is realistic, while the absolute 26 dB target is not guaranteed.
+
+**Detection: URPC2020 test (800 images, 640 px)** ⏳ (YOLOv8s training)
 
 | Method | P | R | mAP@0.5 | mAP@0.5:0.95 | holothurian | echinus | scallop | starfish |
 |---|---|---|---|---|---|---|---|---|
@@ -146,10 +182,16 @@ models in a row**: an enhancement network, then a detector. Phase 1 builds exact
 | funie_then_yolo | | | | | | | | |
 
 ### Next steps
-1. (User) Finish steps 3–4 on Colab; send results tables (Step 2 and Step 4) and the training curves.
-2. (Claude) Record results above and write a short analysis: does enhancement help detection?
-3. (Claude) Phase 1b: `BaselinePredictor` in the backend (FUnIE-GAN + YOLOv8 on CPU), so the web app shows real results.
-4. (Claude) Phase 2: design and build UniMamba on top of `mamba.py`.
+1. (User) Finish steps 3–4 on Colab; send the step 4 table and YOLO training curves.
+2. (Claude) Record detection results; answer "does enhancement help detection?".
+3. (Claude) Add a speed/size benchmark of the baseline (params + FPS on T4), needed for FE-8.1 / PER-3/4.
+4. (Claude) Phase 2: design UniMamba against the SRS (VMamba-style 2D scan, residual enhancement decoder with
+   skip connections, FPN detection head, CIoU + focal loss, L1 + SSIM + perceptual loss, partial supervision).
+5. (Claude, in parallel) Phase 4 web modules, starting with M1 (registration, login, JWT, Guest role).
+
+### Note for the report
+The SRS says EUVP has "more than 20,000 images". That counts all EUVP images; the **paired** subsets
+we train on have 11,435 pairs. Use the paired number when describing training data.
 
 ---
 
