@@ -16,12 +16,11 @@ session (newest entries at the bottom of each phase; the **Current status** box 
 | Phase 0: foundation | ✅ Done |
 | Phase 1: baselines | 🟡 FUnIE-GAN trained and scored ✅; **YOLOv8 training running on Colab** (step 3) |
 | Results tables (Phase 1) | Enhancement ✅ filled in below; detection ⏳ after step 4 |
-| Web app | Runs in Docker with a placeholder model (`stub-grayworld-0.1`) |
+| Web app | **M1 (sign-in) done** ✅; runs in Docker with a placeholder model (`stub-grayworld-0.1`) |
 
 **Next action (user):** let YOLOv8 finish (step 3), run step 4, send screenshots of the step 4 table
-and the YOLO training curves.
-**Next action (Claude):** while YOLO trains, start the web modules (M1 auth first) and the UniMamba
-design; record YOLO results when they arrive.
+and the YOLO training curves. Try the new sign-in screen at http://localhost:3000.
+**Next action (Claude):** M3 (upload + validation) and the UniMamba design; record YOLO results when they arrive.
 
 ---
 
@@ -33,7 +32,7 @@ design; record YOLO results when they arrive.
 | 1 | Two-stage baseline: FUnIE-GAN + YOLOv8, fixed evaluation protocol | FE-3b.5, BO-9 | 🟡 |
 | 2 | UniMamba model: shared VMamba-style backbone (2D selective scan) + enhancement decoder + FPN detection head, partial-supervision multi-task training | Module 3/3a/3b, BO-1–BO-4 | ⏳ |
 | 3 | Evaluation: UniMamba vs baseline (accuracy, params, FPS), ablations, failure cases | Module 8, BO-7, BO-9–BO-11 | ⏳ |
-| 4 | Web platform: auth + roles (M1), upload (M3), dashboard (M2), batch queue (M4), comparison viewer (M5), history (M6), export (M7) | Modules 1, 2, 4–7, FR1–FR7 | ⏳ (can run in parallel with GPU training) |
+| 4 | Web platform: auth + roles (M1), upload (M3), dashboard (M2), batch queue (M4), comparison viewer (M5), history (M6), export (M7) | Modules 1, 2, 4–7, FR1–FR7 | 🟡 M1 done |
 | 5 | Non-functional checks (REL, USE, PER, SEC, POR), deployment guide, report, viva | Ch. 2.3 | ⏳ |
 
 Phase 1b (serving FUnIE-GAN + YOLOv8 in the web app) was **dropped**: SRS SI-5 says Ultralytics YOLO is
@@ -192,6 +191,53 @@ models in a row**: an enhancement network, then a detector. Phase 1 builds exact
 ### Note for the report
 The SRS says EUVP has "more than 20,000 images". That counts all EUVP images; the **paired** subsets
 we train on have 11,435 pairs. Use the paired number when describing training data.
+
+---
+
+## Phase 4: Web platform 🟡 (started 2026-12-01)
+
+### M1: User Session Management ✅ (2026-12-01): Module 1, FR1.1–FR1.6
+**Backend** (`backend/app/`)
+| File | What it does |
+|---|---|
+| `security.py` | bcrypt password hashing (cost 12); signed JWTs: access 15 min, refresh 7 days, guest 24 h |
+| `deps.py` | `get_principal` (who is calling: Researcher or Guest), `require_researcher` (403 for Guests) |
+| `schemas/auth.py` | Input rules: valid email; username 3–30 letters/numbers/underscore; password ≥ 8 with a letter and a number |
+| `routers/auth.py` | `POST /auth/register`, `/login`, `/guest`, `/refresh`, `/logout`, `GET /auth/me` |
+| `main.py` | Validation errors returned as one readable sentence (USE-2) |
+
+| Requirement | How it is met |
+|---|---|
+| FR1.1 register | Unique email (case-insensitive) and username (case-insensitive); signs the user in straight away |
+| FR1.2 login | Email **or** username; 15-min access + 7-day refresh token; one generic error message |
+| FR1.3 guest | Guest token with a random guest id, no account, no refresh token |
+| FR1.4 logout | Refresh token revoked in the `refresh_tokens` table; client tokens cleared |
+| FR1.5 roles | `require_researcher` dependency; History locked for Guests in the UI |
+| FR1.6 renewal | `/auth/refresh`; the frontend renews silently when the access token expires |
+| SEC-2 | Only bcrypt hashes stored (checked in the test and in PostgreSQL) |
+| SEC-4 | Expired, tampered, wrong-type and logged-out tokens all rejected (tests) |
+
+**Extra security (standard practice, no SRS change):**
+- **Refresh-token rotation:** every refresh token works once; using it issues a new one.
+- **Reuse detection:** if an already-used refresh token appears again (a sign of theft), all of that user's sessions are ended.
+- **No account enumeration:** wrong password and unknown user give the same message and take the same time
+  (bcrypt always runs).
+
+**Frontend** (`frontend/src/`)
+| File | What it does |
+|---|---|
+| `api.js` | REST client + session store (localStorage); attaches the token, renews once on 401 |
+| `session.js` | `useSession()` React hook |
+| `pages/AuthPage.jsx` | Mockup M1: Create Account card, Sign In card, Continue as Guest; same validation as server for instant feedback |
+| `components/Layout.jsx` | Sidebar from UI-2: Dashboard, Upload, Batch Processing, History (🔒 for Guests), Support, user card + Logout |
+| `App.jsx` | Routes; signed-out users are sent to `/login` and returned to the page they wanted afterwards |
+
+**Tests:** `backend/tests/test_auth.py`, 19 tests (21 in total with Phase 0), all passing. Also tested end to end
+through Docker (nginx → FastAPI → PostgreSQL): register, me, weak password, bad login, refresh, logout,
+refresh-after-logout (401), guest.
+
+**Design note for M3 (SEC-5):** a Guest can get a new guest id by clicking "Continue as Guest" again, so the
+10-uploads-per-hour limit must also be counted **per IP address** on the server, not only per guest id.
 
 ---
 

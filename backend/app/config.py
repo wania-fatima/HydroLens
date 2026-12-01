@@ -25,6 +25,7 @@ class Settings(BaseSettings):
     jwt_algorithm: str = "HS256"
     access_token_minutes: int = 15
     refresh_token_days: int = 7
+    guest_token_hours: int = 24  # a Guest session (FR1.3) has no refresh token
 
     # Upload rules (FR3.1, FR3.5, FR3.6, FR3.9)
     max_upload_mb: int = 10

@@ -1,43 +1,104 @@
 import { useEffect, useState } from "react";
+import { Link, Navigate, Route, Routes, useLocation } from "react-router-dom";
 import { api } from "./api.js";
+import Layout from "./components/Layout.jsx";
 import { SPECIES_COLORS } from "./constants.js";
+import AuthPage from "./pages/AuthPage.jsx";
+import { useSession } from "./session.js";
 
-// Phase 0 placeholder: proves frontend -> backend -> database wiring.
-// Real screens (M1-M7) are built in the web track.
-export default function App() {
+// Signed-in screens only; anyone else goes to /login and comes back afterwards.
+function RequireSession({ children }) {
+  const session = useSession();
+  const location = useLocation();
+  if (!session) return <Navigate to="/login" replace state={{ from: location.pathname }} />;
+  return children;
+}
+
+function Dashboard() {
+  const session = useSession();
   const [health, setHealth] = useState(null);
   const [error, setError] = useState(null);
 
   useEffect(() => {
-    api("/health").then(setHealth).catch((e) => setError(e.message));
+    api("/health", { auth: false }).then(setHealth).catch((e) => setError(e.message));
   }, []);
 
+  const name = session?.role === "guest" ? "Guest" : session?.user?.username;
   return (
-    <main className="container">
-      <h1>HydroLens</h1>
-      <p>Unified Underwater Image Enhancement and Marine Species Detection</p>
-      <section className="card">
-        <h2>System status</h2>
-        {error && <p className="error">Backend unreachable: {error}</p>}
-        {!health && !error && <p>Checking…</p>}
-        {health && (
-          <ul>
-            <li>API: {health.status}</li>
-            <li>Database: {health.database}</li>
-            <li>Model: {health.model}</li>
+    <>
+      <h1>Welcome, {name}</h1>
+      <p className="muted">Upload an underwater image to enhance it and detect marine species.</p>
+      <div className="grid-2">
+        <section className="card">
+          <h2>System status</h2>
+          {error && <p className="msg msg-error">Backend unreachable: {error}</p>}
+          {!health && !error && <p>Checking…</p>}
+          {health && (
+            <ul className="status-list">
+              <li>API: <b>{health.status}</b></li>
+              <li>Database: <b>{health.database}</b></li>
+              <li>Model: <b>{health.model}</b></li>
+            </ul>
+          )}
+        </section>
+        <section className="card">
+          <h2>Species detected</h2>
+          <ul className="legend">
+            {Object.entries(SPECIES_COLORS).map(([species, color]) => (
+              <li key={species}>
+                <span className="swatch" style={{ background: color }} /> {species}
+              </li>
+            ))}
           </ul>
-        )}
-      </section>
+        </section>
+      </div>
+    </>
+  );
+}
+
+function ComingSoon({ title, module }) {
+  return (
+    <>
+      <h1>{title}</h1>
       <section className="card">
-        <h2>Species</h2>
-        <ul className="legend">
-          {Object.entries(SPECIES_COLORS).map(([name, color]) => (
-            <li key={name}>
-              <span className="swatch" style={{ background: color }} /> {name}
-            </li>
-          ))}
-        </ul>
+        <p className="muted">This screen is built in {module}.</p>
       </section>
-    </main>
+    </>
+  );
+}
+
+function History() {
+  const session = useSession();
+  if (session?.role === "guest") {
+    // FR1.5: Guests cannot use processing history
+    return (
+      <>
+        <h1>Processing History</h1>
+        <section className="card locked">
+          <h2>🔒 History needs an account</h2>
+          <p>Guests have no saved history. Create a free Researcher account to keep every result.</p>
+          <Link className="btn btn-primary" to="/login">Create an account</Link>
+        </section>
+      </>
+    );
+  }
+  return <ComingSoon title="Processing History" module="Module 7 (M6)" />;
+}
+
+export default function App() {
+  const session = useSession();
+  return (
+    <Routes>
+      {/* Guests may still open /login to create an account; Researchers are sent home */}
+      <Route path="/login" element={session && session.role !== "guest" ? <Navigate to="/" replace /> : <AuthPage />} />
+      <Route element={<RequireSession><Layout /></RequireSession>}>
+        <Route index element={<Dashboard />} />
+        <Route path="upload" element={<ComingSoon title="Upload" module="Module 2 (M3)" />} />
+        <Route path="batch" element={<ComingSoon title="Batch Processing" module="Module 4 (M4)" />} />
+        <Route path="history" element={<History />} />
+        <Route path="support" element={<ComingSoon title="Support" module="a later phase" />} />
+      </Route>
+      <Route path="*" element={<Navigate to="/" replace />} />
+    </Routes>
   );
 }
