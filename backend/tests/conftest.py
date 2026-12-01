@@ -16,8 +16,12 @@ def fresh_db():
     import app.models  # noqa: F401  (registers tables)
     from app.database import Base, engine
 
+    from app.routers.auth import account_limiter, ip_limiter
+
     Base.metadata.drop_all(engine)
     Base.metadata.create_all(engine)
+    account_limiter.clear()
+    ip_limiter.clear()
     yield
 
 

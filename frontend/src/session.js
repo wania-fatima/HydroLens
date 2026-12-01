@@ -1,7 +1,12 @@
-// React hook over the session store in api.js.
+// React hooks over the session store in api.js.
 import { useSyncExternalStore } from "react";
-import { getSession, onSessionChange } from "./api.js";
+import { getState, subscribe } from "./api.js";
+
+/** {ready, session}: ready is false until bootstrap() has restored the session. */
+export function useAuthState() {
+  return useSyncExternalStore(subscribe, getState);
+}
 
 export function useSession() {
-  return useSyncExternalStore(onSessionChange, getSession);
+  return useAuthState().session;
 }

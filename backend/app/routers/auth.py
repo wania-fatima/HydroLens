@@ -3,13 +3,20 @@
 POST /auth/register   create a Researcher account and sign in          FR1.1
 POST /auth/login      sign in with email or username + password        FR1.2
 POST /auth/guest      continue as Guest (no account)                   FR1.3
-POST /auth/refresh    new access token from a valid refresh token      FR1.6
+POST /auth/refresh    new access token from the refresh cookie         FR1.6
 POST /auth/logout     revoke the refresh token on the server           FR1.4
 GET  /auth/me         who am I (role decides which features show)      FR1.5
+
+Token handling:
+  access token   returned in the JSON body; the frontend keeps it in memory only
+  refresh token  set as an httpOnly, SameSite=Strict cookie limited to /api/v1/auth, so page
+                 JavaScript can never read it (protects against XSS token theft). Rotated on
+                 every use; reuse of an old one ends all of the user's sessions.
 """
 from datetime import datetime, timezone
 
-from fastapi import APIRouter, Depends, HTTPException, Response, status
+from fastapi import APIRouter, Cookie, Depends, HTTPException, Request, Response, status
+from fastapi.responses import JSONResponse
 from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 
@@ -17,7 +24,8 @@ from app.config import get_settings
 from app.database import get_db
 from app.deps import get_principal
 from app.models import RefreshToken, Role, User
-from app.schemas.auth import LoginRequest, RefreshRequest, RegisterRequest, SessionOut, UserOut
+from app.ratelimit import FailureLimiter
+from app.schemas.auth import LoginRequest, RegisterRequest, SessionOut, UserOut
 from app.security import (DUMMY_HASH, REFRESH, Principal, TokenError, create_access_token,
                           create_guest_token, create_refresh_token, decode_token, hash_password,
                           verify_password)
@@ -25,8 +33,14 @@ from app.security import (DUMMY_HASH, REFRESH, Principal, TokenError, create_acc
 router = APIRouter(prefix="/auth", tags=["auth"])
 settings = get_settings()
 
+COOKIE = settings.refresh_cookie_name
+COOKIE_PATH = f"{settings.api_prefix}/auth"
 _BAD_LOGIN = "Incorrect email/username or password. Please check and try again."
 _BAD_REFRESH = "Your session has expired. Please sign in again."
+
+_window, _lockout = settings.login_window_minutes * 60, settings.login_lockout_minutes * 60
+account_limiter = FailureLimiter(settings.login_max_failures, _window, _lockout)
+ip_limiter = FailureLimiter(settings.login_ip_max_failures, _window, _lockout)
 
 
 def _now() -> datetime:
@@ -37,17 +51,43 @@ def _aware(dt: datetime) -> datetime:  # SQLite returns naive datetimes
     return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
 
 
-def _issue_session(db: Session, user: User) -> SessionOut:
+def client_ip(request: Request) -> str:
+    """Real client IP. Behind nginx, uvicorn --proxy-headers fills request.client from X-Forwarded-For."""
+    return request.client.host if request.client else "unknown"
+
+
+def _set_refresh_cookie(response: Response, token: str) -> None:
+    response.set_cookie(COOKIE, token, max_age=settings.refresh_token_days * 86400, httponly=True,
+                        secure=settings.cookie_secure, samesite="strict", path=COOKIE_PATH)
+
+
+def _clear_refresh_cookie(response: Response) -> None:
+    response.delete_cookie(COOKIE, path=COOKIE_PATH, httponly=True, secure=settings.cookie_secure,
+                           samesite="strict")
+
+
+def _issue_session(db: Session, user: User, response: Response) -> SessionOut:
     refresh, jti, exp = create_refresh_token(user.id)
     db.add(RefreshToken(user_id=user.id, jti=jti, expires_at=exp))
     db.commit()
-    return SessionOut(access_token=create_access_token(user.id, user.role), refresh_token=refresh,
+    _set_refresh_cookie(response, refresh)
+    return SessionOut(access_token=create_access_token(user.id, user.role),
                       expires_in=settings.access_token_minutes * 60, role=user.role,
                       user=UserOut.model_validate(user))
 
 
+def _too_many(seconds: int) -> HTTPException:
+    minutes = max(1, round(seconds / 60))
+    return HTTPException(
+        status.HTTP_429_TOO_MANY_REQUESTS,
+        detail=f"Too many failed sign-in attempts. Please wait {minutes} minute{'s' if minutes > 1 else ''} "
+               "and try again.",
+        headers={"Retry-After": str(seconds)},
+    )
+
+
 @router.post("/register", response_model=SessionOut, status_code=status.HTTP_201_CREATED)
-def register(body: RegisterRequest, db: Session = Depends(get_db)):
+def register(body: RegisterRequest, response: Response, db: Session = Depends(get_db)):
     if db.scalar(select(User.id).where(User.email == body.email)):
         raise HTTPException(status.HTTP_409_CONFLICT,
                             detail="An account with this email already exists. Please sign in instead.")
@@ -58,22 +98,33 @@ def register(body: RegisterRequest, db: Session = Depends(get_db)):
                 role=Role.RESEARCHER)
     db.add(user)
     db.commit()
-    return _issue_session(db, user)
+    return _issue_session(db, user, response)
 
 
 @router.post("/login", response_model=SessionOut)
-def login(body: LoginRequest, db: Session = Depends(get_db)):
-    ident = body.identifier.strip()
-    cond = (User.email == ident.lower()) if "@" in ident else (func.lower(User.username) == ident.lower())
+def login(body: LoginRequest, request: Request, response: Response, db: Session = Depends(get_db)):
+    ident = body.identifier.strip().lower()
+    acct_key, ip_key = f"acct:{ident}", f"ip:{client_ip(request)}"
+    wait = max(account_limiter.retry_after(acct_key), ip_limiter.retry_after(ip_key))
+    if wait:
+        raise _too_many(wait)
+
+    cond = (User.email == ident) if "@" in ident else (func.lower(User.username) == ident)
     user = db.scalar(select(User).where(cond))
     # Always run bcrypt, so unknown accounts and wrong passwords take the same time.
     ok = verify_password(body.password, user.password_hash if user else DUMMY_HASH)
     if not (user and ok):
+        account_limiter.fail(acct_key)
+        ip_limiter.fail(ip_key)
+        wait = max(account_limiter.retry_after(acct_key), ip_limiter.retry_after(ip_key))
+        if wait:  # this attempt was the one that triggered the lock
+            raise _too_many(wait)
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, detail=_BAD_LOGIN)
-    # housekeeping: drop this user's expired refresh tokens
+
+    account_limiter.reset(acct_key)
     db.query(RefreshToken).filter(RefreshToken.user_id == user.id,
-                                  RefreshToken.expires_at < _now()).delete()
-    return _issue_session(db, user)
+                                  RefreshToken.expires_at < _now()).delete()  # housekeeping
+    return _issue_session(db, user, response)
 
 
 @router.post("/guest", response_model=SessionOut)
@@ -82,39 +133,52 @@ def continue_as_guest():
     return SessionOut(access_token=token, expires_in=settings.guest_token_hours * 3600, role=Role.GUEST)
 
 
-@router.post("/refresh", response_model=SessionOut)
-def refresh(body: RefreshRequest, db: Session = Depends(get_db)):
+@router.post("/refresh", response_model=SessionOut, responses={401: {"description": "Session expired"}})
+def refresh(response: Response, db: Session = Depends(get_db),
+            refresh_token: str | None = Cookie(default=None, alias=COOKIE)):
+    def reject() -> JSONResponse:
+        """401 that also deletes the dead cookie (a raised HTTPException would drop cookie changes)."""
+        r = JSONResponse({"detail": _BAD_REFRESH}, status_code=status.HTTP_401_UNAUTHORIZED)
+        _clear_refresh_cookie(r)
+        return r
+
+    if not refresh_token:
+        return reject()
     try:
-        claims = decode_token(body.refresh_token, REFRESH)
+        claims = decode_token(refresh_token, REFRESH)
     except TokenError:
-        raise HTTPException(status.HTTP_401_UNAUTHORIZED, detail=_BAD_REFRESH) from None
+        return reject()
     row = db.scalar(select(RefreshToken).where(RefreshToken.jti == claims.get("jti")))
     if row is None or str(row.user_id) != claims.get("sub"):
-        raise HTTPException(status.HTTP_401_UNAUTHORIZED, detail=_BAD_REFRESH)
+        return reject()
     if row.revoked_at is not None:
         # A revoked token was used again: it may have been stolen. End every session of this user.
         db.execute(update(RefreshToken).where(RefreshToken.user_id == row.user_id,
                                               RefreshToken.revoked_at.is_(None)).values(revoked_at=_now()))
         db.commit()
-        raise HTTPException(status.HTTP_401_UNAUTHORIZED, detail=_BAD_REFRESH)
+        return reject()
     if _aware(row.expires_at) <= _now():
-        raise HTTPException(status.HTTP_401_UNAUTHORIZED, detail=_BAD_REFRESH)
+        return reject()
     user = db.get(User, row.user_id)
     row.revoked_at = _now()  # rotation: each refresh token works exactly once
-    return _issue_session(db, user)
+    return _issue_session(db, user, response)
 
 
 @router.post("/logout", status_code=status.HTTP_204_NO_CONTENT)
-def logout(body: RefreshRequest, db: Session = Depends(get_db)):
+def logout(response: Response, db: Session = Depends(get_db),
+           refresh_token: str | None = Cookie(default=None, alias=COOKIE)):
     """Always 204, so the response never reveals whether a token was valid."""
-    try:
-        claims = decode_token(body.refresh_token, REFRESH)
-    except TokenError:
-        return Response(status_code=status.HTTP_204_NO_CONTENT)
-    db.execute(update(RefreshToken).where(RefreshToken.jti == claims.get("jti"),
-                                          RefreshToken.revoked_at.is_(None)).values(revoked_at=_now()))
-    db.commit()
-    return Response(status_code=status.HTTP_204_NO_CONTENT)
+    response.status_code = status.HTTP_204_NO_CONTENT
+    _clear_refresh_cookie(response)
+    if refresh_token:
+        try:
+            jti = decode_token(refresh_token, REFRESH).get("jti")
+        except TokenError:
+            return response
+        db.execute(update(RefreshToken).where(RefreshToken.jti == jti, RefreshToken.revoked_at.is_(None))
+                   .values(revoked_at=_now()))
+        db.commit()
+    return response
 
 
 @router.get("/me")

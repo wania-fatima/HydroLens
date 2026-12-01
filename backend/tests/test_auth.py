@@ -26,7 +26,11 @@ def test_register_signs_in_and_hashes_password(client):
     r = register(client)
     assert r.status_code == 201
     body = r.json()
-    assert body["role"] == "researcher" and body["access_token"] and body["refresh_token"]
+    assert body["role"] == "researcher" and body["access_token"]
+    assert "refresh_token" not in body  # never in the body, only in the httpOnly cookie
+    cookie = r.headers["set-cookie"]
+    assert "hl_refresh=" in cookie and "HttpOnly" in cookie and "SameSite=strict" in cookie
+    assert "Path=/api/v1/auth" in cookie
     assert body["user"]["email"] == "alice@example.com"  # stored lower-case
     assert body["expires_in"] == 15 * 60  # FR1.2: 15-minute access token
     with SessionLocal() as db:
@@ -80,7 +84,7 @@ def test_guest_session(client):
     r = client.post(f"{API}/guest")
     body = r.json()
     assert r.status_code == 200 and body["role"] == "guest"
-    assert body["refresh_token"] is None and body["user"] is None
+    assert "set-cookie" not in r.headers and body["user"] is None  # no refresh token for Guests
     me = client.get(f"{API}/me", headers=bearer(body["access_token"]))
     assert me.json() == {"role": "guest", "user": None}
 
@@ -103,36 +107,96 @@ def test_me_requires_valid_token(client):
 
 
 def test_refresh_token_cannot_be_used_as_access_token(client):
-    refresh = register(client).json()["refresh_token"]
+    register(client)
+    refresh = client.cookies.get("hl_refresh")
     assert client.get(f"{API}/me", headers=bearer(refresh)).status_code == 401
 
 
 # ---------------------------------------------------------------- FR1.6 refresh (+ rotation)
+def refresh_with(client, token):
+    client.cookies.set("hl_refresh", token, path="/api/v1/auth")
+    return client.post(f"{API}/refresh")
+
+
 def test_refresh_rotates_and_detects_reuse(client):
-    old = register(client).json()["refresh_token"]
-    r = client.post(f"{API}/refresh", json={"refresh_token": old})
+    register(client)
+    old = client.cookies.get("hl_refresh")
+    r = client.post(f"{API}/refresh")  # browser sends the cookie automatically
     assert r.status_code == 200
-    new = r.json()["refresh_token"]
-    assert new != old and client.get(f"{API}/me", headers=bearer(r.json()["access_token"])).status_code == 200
+    new = client.cookies.get("hl_refresh")
+    assert new and new != old
+    assert client.get(f"{API}/me", headers=bearer(r.json()["access_token"])).status_code == 200
     # the old token was used once already -> rejected, and treated as possible theft:
-    assert client.post(f"{API}/refresh", json={"refresh_token": old}).status_code == 401
+    r = refresh_with(client, old)
+    assert r.status_code == 401 and 'hl_refresh=""' in r.headers["set-cookie"]  # dead cookie deleted
     # ... which revokes every session of the user, including the new token
-    assert client.post(f"{API}/refresh", json={"refresh_token": new}).status_code == 401
+    assert refresh_with(client, new).status_code == 401
 
 
-def test_expired_refresh_token_rejected(client):
+def test_refresh_without_cookie_or_with_expired_token(client):
+    assert client.post(f"{API}/refresh").status_code == 401
     register(client)
     expired, _ = _encode({"sub": "1", "type": "refresh", "jti": "x"}, timedelta(seconds=-1))
-    assert client.post(f"{API}/refresh", json={"refresh_token": expired}).status_code == 401
+    assert refresh_with(client, expired).status_code == 401
 
 
 # ---------------------------------------------------------------- FR1.4 logout
 def test_logout_revokes_refresh_token(client):
-    refresh = register(client).json()["refresh_token"]
-    assert client.post(f"{API}/logout", json={"refresh_token": refresh}).status_code == 204
-    assert client.post(f"{API}/refresh", json={"refresh_token": refresh}).status_code == 401
+    register(client)
+    token = client.cookies.get("hl_refresh")
+    r = client.post(f"{API}/logout")
+    assert r.status_code == 204 and 'hl_refresh=""' in r.headers["set-cookie"]
+    assert refresh_with(client, token).status_code == 401
     with SessionLocal() as db:
         assert db.query(RefreshToken).one().revoked_at is not None
-    # logging out twice, or with garbage, is harmless and reveals nothing
-    assert client.post(f"{API}/logout", json={"refresh_token": refresh}).status_code == 204
-    assert client.post(f"{API}/logout", json={"refresh_token": "garbage"}).status_code == 204
+    # logging out twice, with garbage, or with no cookie is harmless and reveals nothing
+    assert client.post(f"{API}/logout").status_code == 204
+    client.cookies.set("hl_refresh", "garbage", path="/api/v1/auth")
+    assert client.post(f"{API}/logout").status_code == 204
+
+
+# ---------------------------------------------------------------- password-guessing protection
+def login(client, identifier="alice_r", password="wrongPass1"):
+    return client.post(f"{API}/login", json={"identifier": identifier, "password": password})
+
+
+def test_account_locks_after_5_failures(client):
+    register(client)
+    for _ in range(4):
+        assert login(client).status_code == 401
+    r = login(client)  # 5th failure triggers the lock
+    assert r.status_code == 429 and "wait 5 minutes" in r.json()["detail"]
+    assert int(r.headers["Retry-After"]) > 0
+    # even the right password is refused while locked
+    assert login(client, password=ALICE["password"]).status_code == 429
+    # other accounts are unaffected
+    register(client, email="b@example.com", username="bob_r")
+    assert login(client, "bob_r", ALICE["password"]).status_code == 200
+
+
+def test_success_resets_failure_count(client):
+    register(client)
+    for _ in range(4):
+        login(client)
+    assert login(client, password=ALICE["password"]).status_code == 200
+    for _ in range(4):
+        assert login(client).status_code == 401  # count started again from zero
+
+
+def test_ip_lock_stops_guessing_across_many_accounts(client):
+    for i in range(19):
+        assert login(client, f"nobody{i}").status_code == 401
+    assert login(client, "nobody19").status_code == 429  # 20th failure from the same IP
+
+
+def test_limiter_unlocks_after_lockout():
+    from app.ratelimit import FailureLimiter
+
+    now = [0.0]
+    lim = FailureLimiter(max_failures=2, window_s=60, lockout_s=300, clock=lambda: now[0])
+    lim.fail("k"); lim.fail("k")
+    assert lim.retry_after("k") == 301
+    now[0] = 301
+    assert lim.retry_after("k") == 0
+    now[0] = 400; lim.fail("k"); now[0] = 470; lim.fail("k")  # failures 70 s apart: outside window
+    assert lim.retry_after("k") == 0

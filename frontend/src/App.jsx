@@ -4,7 +4,9 @@ import { api } from "./api.js";
 import Layout from "./components/Layout.jsx";
 import { SPECIES_COLORS } from "./constants.js";
 import AuthPage from "./pages/AuthPage.jsx";
-import { useSession } from "./session.js";
+import { Lock } from "lucide-react";
+import { Droplet } from "./components/Logo.jsx";
+import { useAuthState, useSession } from "./session.js";
 
 // Signed-in screens only; anyone else goes to /login and comes back afterwards.
 function RequireSession({ children }) {
@@ -86,7 +88,14 @@ function History() {
 }
 
 export default function App() {
-  const session = useSession();
+  const { ready, session } = useAuthState();
+  if (!ready) {
+    return (
+      <div className="splash" role="status" aria-label="Loading">
+        <Droplet size={44} />
+      </div>
+    );
+  }
   return (
     <Routes>
       {/* Guests may still open /login to create an account; Researchers are sent home */}

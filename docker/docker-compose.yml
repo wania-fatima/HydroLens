@@ -20,7 +20,9 @@ services:
       MODEL_BACKEND: ${MODEL_BACKEND:-stub}
     volumes: [storage:/app/storage]
     depends_on: { db: { condition: service_healthy } }
-    ports: ["8000:8000"]
+    # API docs at http://localhost:8000/docs, reachable from this machine only, so nobody can
+    # bypass nginx and fake X-Forwarded-For
+    ports: ["127.0.0.1:8000:8000"]
 
   frontend:
     build: { context: .., dockerfile: docker/frontend.Dockerfile }

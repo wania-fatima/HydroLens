@@ -26,6 +26,16 @@ class Settings(BaseSettings):
     access_token_minutes: int = 15
     refresh_token_days: int = 7
     guest_token_hours: int = 24  # a Guest session (FR1.3) has no refresh token
+    # Refresh token lives in an httpOnly cookie (page scripts cannot read it). Set COOKIE_SECURE=true
+    # when served over HTTPS (SEC-6) so the browser only sends it on encrypted connections.
+    cookie_secure: bool = False
+    refresh_cookie_name: str = "hl_refresh"
+
+    # Password-guessing protection on /auth/login
+    login_max_failures: int = 5  # per account, within the window
+    login_ip_max_failures: int = 20  # per client IP, within the window
+    login_window_minutes: int = 15
+    login_lockout_minutes: int = 5
 
     # Upload rules (FR3.1, FR3.5, FR3.6, FR3.9)
     max_upload_mb: int = 10

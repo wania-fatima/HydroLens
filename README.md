@@ -1,5 +1,7 @@
 # HydroLens
 
+[![CI](https://github.com/wania-fatima/HydroLens/actions/workflows/ci.yml/badge.svg?branch=dev)](https://github.com/wania-fatima/HydroLens/actions/workflows/ci.yml)
+
 Unified underwater image enhancement and marine species detection (UniMamba model + web platform).
 Final Year Project, BS Data Science, COMSATS University Islamabad.
 

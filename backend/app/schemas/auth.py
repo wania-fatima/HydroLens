@@ -41,10 +41,6 @@ class LoginRequest(BaseModel):
     password: str = Field(min_length=1, max_length=128)
 
 
-class RefreshRequest(BaseModel):
-    refresh_token: str
-
-
 class UserOut(BaseModel):
     id: int
     email: str
@@ -58,8 +54,7 @@ class UserOut(BaseModel):
 class SessionOut(BaseModel):
     """Returned by register, login, guest and refresh."""
 
-    access_token: str
-    refresh_token: str | None = None  # Guests get none (FR1.3)
+    access_token: str  # the refresh token is never in the body: it is set as an httpOnly cookie
     token_type: str = "bearer"
     expires_in: int  # access token lifetime, seconds
     role: str
