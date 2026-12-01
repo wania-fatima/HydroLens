@@ -47,6 +47,10 @@ class Settings(BaseSettings):
     # Background processing thread (tests switch it off and call worker.process_next() directly)
     start_worker: bool = True
 
+    # Data retention (docs/data_retention.md). Guests have no history, so their data is deleted (SEC-7).
+    guest_retention_hours: int = 24
+    cleanup_interval_minutes: int = 10
+
     # Storage for originals, enhanced outputs and thumbnails
     storage_dir: Path = BACKEND_DIR / "storage"
 

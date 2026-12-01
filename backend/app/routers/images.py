@@ -1,20 +1,22 @@
 """Module 2: Image Upload and Validation (Mockup M3, FR3.1-FR3.12) + result retrieval.
 
-POST   /images                  upload one image (multipart field "file")     FR3.1, FR3.4-FR3.6, FR3.9
+POST   /images                  upload one image (multipart "file", optional "batch_id")  FR3.1-FR3.9, FR4.1
 POST   /images/{id}/process     queue it for the model                        FR3.10, FR4.4
 GET    /images/{id}             status, queue position, and the result        FR3.11, FR3.12
 DELETE /images/{id}             remove an upload that was not processed       FR3.8
 GET    /images/{id}/original    processed input image (1024 px)               FR5.1
 GET    /images/{id}/enhanced    enhanced PNG                                  FR7.2
 GET    /images/{id}/thumbnail   256 px thumbnail                              FR3.6
+GET    /images/{id}/export      detection results as a JSON file              FR7.3
 GET    /uploads/quota           Guest uploads left this hour                  FR3.9
 
 Every image belongs to one Researcher or one Guest session; any other caller gets 404 (SEC-1).
 """
+import re
 from datetime import datetime, timedelta, timezone
 
-from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile, status
-from fastapi.responses import FileResponse, Response
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile, status
+from fastapi.responses import FileResponse, JSONResponse, Response
 from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
@@ -23,7 +25,7 @@ from app.config import get_settings
 from app.database import get_db
 from app.deps import get_principal
 from app.imaging import EXTENSIONS, InvalidImage, preprocess, validate_upload
-from app.models import Image, ImageStatus
+from app.models import Batch, Image, ImageStatus
 from app.routers.auth import client_ip
 from app.schemas.images import ImageOut, QuotaOut
 from app.schemas.inference import BBox, Detection, InferenceResult
@@ -101,9 +103,13 @@ def quota(request: Request, p: Principal = Depends(get_principal), db: Session =
 
 
 @router.post("/images", response_model=ImageOut, status_code=status.HTTP_201_CREATED)
-async def upload(request: Request, file: UploadFile = File(...), p: Principal = Depends(get_principal),
-                 db: Session = Depends(get_db)):
+async def upload(request: Request, file: UploadFile = File(...), batch_id: int | None = Form(default=None),
+                 p: Principal = Depends(get_principal), db: Session = Depends(get_db)):
     ip = client_ip(request)
+    if batch_id is not None:
+        batch = db.get(Batch, batch_id)
+        if batch is None or not ((p.user_id and batch.user_id == p.user_id) or (p.guest_id and batch.guest_id == p.guest_id)):
+            raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Batch not found.")
     q = guest_quota(db, p, ip)
     if not q.unlimited and q.remaining <= 0:
         mins = max(1, round((q.resets_in_seconds or 3600) / 60))
@@ -126,7 +132,8 @@ async def upload(request: Request, file: UploadFile = File(...), p: Principal = 
     thumb = storage.save_image("thumbnails", prepared.thumbnail, "JPEG")
     img = Image(user_id=p.user_id, guest_id=p.guest_id, client_ip=ip, original_filename=name,
                 original_path=original, processed_path=processed, thumbnail_path=thumb,
-                width=prepared.processed.width, height=prepared.processed.height, status=ImageStatus.UPLOADED)
+                width=prepared.processed.width, height=prepared.processed.height, status=ImageStatus.UPLOADED,
+                batch_id=batch_id)
     db.add(img)
     db.commit()
     return image_out(db, img)
@@ -160,6 +167,35 @@ def remove(image_id: int, p: Principal = Depends(get_principal), db: Session = D
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
+def export_payload(img: Image) -> dict:
+    """FR7.3: image metadata + detection array. Boxes are pixels in the processed image."""
+    r = img.result
+    return {
+        "format": "hydrolens-result/1",
+        "image": {"id": img.id, "file_name": img.original_filename, "width": img.width, "height": img.height,
+                  "uploaded_at": _aware(img.created_at).isoformat(),
+                  "processed_at": _aware(img.completed_at).isoformat() if img.completed_at else None},
+        "model": {"version": r.model_version, "processing_ms": r.processing_ms},
+        "summary": {"num_detections": r.num_detections, "avg_confidence": r.avg_confidence},
+        "bbox_format": "x1, y1, x2, y2 in pixels of the processed image (longest side 1024)",
+        "detections": r.detections,
+    }
+
+
+def download_name(img: Image, suffix: str) -> str:
+    stem = re.sub(r"[^A-Za-z0-9._-]+", "_", img.original_filename.rsplit(".", 1)[0])[:80] or "image"
+    return f"{stem}_{suffix}"
+
+
+@router.get("/images/{image_id}/export")
+def export_json(image_id: int, p: Principal = Depends(get_principal), db: Session = Depends(get_db)):
+    img = _owned(db, image_id, p)
+    if img.result is None:
+        raise HTTPException(status.HTTP_409_CONFLICT, detail="This image has not been processed yet, so there is nothing to export.")
+    name = download_name(img, "detections.json")
+    return JSONResponse(export_payload(img), headers={"Content-Disposition": f'attachment; filename="{name}"'})
+
+
 _FILES = {"original": ("processed_path", "image/jpeg"), "thumbnail": ("thumbnail_path", "image/jpeg")}
 
 
@@ -178,4 +214,7 @@ def image_file(image_id: int, kind: str, p: Principal = Depends(get_principal), 
     path = storage.path(key)
     if not path.exists():
         raise HTTPException(status.HTTP_404_NOT_FOUND, detail="File no longer available.")
-    return FileResponse(path, media_type=media, headers={"Cache-Control": "private, max-age=3600"})
+    headers = {"Cache-Control": "private, max-age=3600"}
+    if kind == "enhanced":  # FR7.2: one-click PNG download keeps a meaningful file name
+        headers["Content-Disposition"] = f'inline; filename="{download_name(img, "enhanced.png")}"'
+    return FileResponse(path, media_type=media, headers=headers)

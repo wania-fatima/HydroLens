@@ -16,13 +16,13 @@ session (newest entries at the bottom of each phase; the **Current status** box 
 | Phase 0: foundation | ✅ Done |
 | Phase 1: baselines | 🟡 FUnIE-GAN trained and scored ✅; **YOLOv8 training running on Colab** (step 3) |
 | Results tables (Phase 1) | Enhancement ✅ filled in below; detection ⏳ after step 4 |
-| Web app | **M1 ✅ (+4 upgrades), M3 ✅, M2 core ✅**, mockup theme ✅; placeholder model (`stub-grayworld-0.1`) |
-| Tests / CI | 43 backend + 22 frontend + 5 ML tests; **GitHub Actions CI passing** ✅ |
-| Committee question (history retention) | Answered in `docs/data_retention.md` ✅ |
+| Web app | **M1, M2, M3, M4, M5, M7 ✅** (only M6 History left), mockup theme ✅; placeholder model (`stub-grayworld-0.1`) |
+| Tests / CI | 48 backend + 27 frontend + 5 ML tests; **GitHub Actions CI passing** ✅ |
+| Committee question (history retention) | Answered in `docs/data_retention.md` ✅; Guest 24-hour deletion implemented ✅ |
 
-**Next action (user):** let YOLOv8 finish, run step 4, send the step 4 table and YOLO curves. Try
-upload → process → result at http://localhost:3000. Take the retention answer to the committee.
-**Next action (Claude):** M4 batch processing, M5 comparison viewer, M7 export; UniMamba design.
+**Next action (user):** let YOLOv8 finish, run step 4, send the step 4 table and YOLO curves. Click through
+Upload → Result (try Before / After) → Compare → Export, and Batch Processing, at http://localhost:3000.
+**Next action (Claude):** M6 History (with the retention rules), then UniMamba design (Phase 2).
 
 ---
 
@@ -34,7 +34,7 @@ upload → process → result at http://localhost:3000. Take the retention answe
 | 1 | Two-stage baseline: FUnIE-GAN + YOLOv8, fixed evaluation protocol | FE-3b.5, BO-9 | 🟡 |
 | 2 | UniMamba model: shared VMamba-style backbone (2D selective scan) + enhancement decoder + FPN detection head, partial-supervision multi-task training | Module 3/3a/3b, BO-1–BO-4 | ⏳ |
 | 3 | Evaluation: UniMamba vs baseline (accuracy, params, FPS), ablations, failure cases | Module 8, BO-7, BO-9–BO-11 | ⏳ |
-| 4 | Web platform: auth + roles (M1), upload (M3), dashboard (M2), batch queue (M4), comparison viewer (M5), history (M6), export (M7) | Modules 1, 2, 4–7, FR1–FR7 | 🟡 M1, M3, M2-core done |
+| 4 | Web platform: auth + roles (M1), upload (M3), dashboard (M2), batch queue (M4), comparison viewer (M5), history (M6), export (M7) | Modules 1, 2, 4–7, FR1–FR7 | 🟡 all but M6 done |
 | 5 | Non-functional checks (REL, USE, PER, SEC, POR), deployment guide, report, viva | Ch. 2.3 | ⏳ |
 
 Phase 1b (serving FUnIE-GAN + YOLOv8 in the web app) was **dropped**: SRS SI-5 says Ultralytics YOLO is
@@ -309,6 +309,41 @@ model version. A heavy user (20 images/day for 5 years) needs ~10 GB instead of 
 job, per-user quota with an 80% warning, export/delete by the user, Guest data deleted after 24 h, nightly
 backups, and S3 lifecycle tiers for cloud deployment. Proposed SRS additions: FR6.4–FR6.6, REL-5, SEC-7.
 To be implemented with M6 (History).
+
+### Result-screen level-ups (approved by the user, 2026-12-01)
+| Upgrade | How |
+|---|---|
+| Before / After slider | `components/BeforeAfter.jsx`: original clipped over the enhanced image; a real range input drives it (mouse, touch, arrow keys); switch "Detections / Before / After" on the result card |
+| Highlight a detection | Hover or click a list item or a box: that box gets thicker, others dim; each box has a hover tooltip "Species NN% confidence" (`components/DetectionOverlay.jsx`) |
+| Guest data deleted after 24 h (SEC-7) | `worker.cleanup_guest_data()` runs every 10 min in the worker thread: deletes Guest images, results, files and empty batches older than `GUEST_RETENTION_HOURS` (24); Researcher data untouched; queued/processing images wait until done |
+
+### M4: Batch Processing Manager ✅ (2026-12-01): Module 4, FR4.1–FR4.6
+Backend `routers/batches.py`: `POST /batches` (name), images uploaded with `batch_id`, `POST /batches/{id}/start`
+(queues all uploaded images with one timestamp, so the queue orders them by id = submission order),
+`GET /batches/{id}` (counts, percent, images with queue positions), `GET /batches` (recent 20).
+Frontend `pages/BatchPage.jsx`: batch name, multi-file drop zone, per-file browser checks, **rejected files
+listed with reasons** (FR4.2), per-file upload progress, Start Batch → live page `/batch/:id` with Total / Done /
+Processing / Queued / Failed cards, progress bar, queue table with position and **View Results** (FR4.6); polls
+every 1.5 s while active (FR4.3). Guest limit counts each image (FR3.9); after a 429 the remaining files are
+listed as rejected. A failed image never stops the batch (FR4.5, tested).
+
+### M5: Results Comparison Viewer ✅ (2026-12-01): Module 5, FR5.1–FR5.4
+`pages/ComparePage.jsx`: Original (left) and Enhanced with boxes (right); **one shared zoom/pan transform**
+drives both panels (FR5.2): +/−/reset buttons with % readout, mouse-wheel zoom around the cursor (native
+non-passive listener so the page doesn't scroll), drag to pan, keyboard (+, −, 0, arrows). Zoom 100–800%, and
+the image can't be dragged out of view (`zoomAt` / `clampView`, unit-tested). Species legend (FR5.4).
+
+### M7: Export and Report Manager ✅ (2026-12-01): Module 6, FR7.1–FR7.3
+`GET /images/{id}/export` returns `hydrolens-result/1` JSON (image metadata, model version, summary,
+`bbox_format`, detections) as a download named `<file>_detections.json`; the enhanced PNG is served with
+`<file>_enhanced.png`. `pages/ExportPage.jsx`: summary card with thumbnail, file name and detections (FR7.1),
+one-click Download PNG (FR7.2) and Download JSON (FR7.3), green success message (UI-5).
+
+**Tests:** `backend/tests/test_batches_export.py` (5 tests: batch order/counts/failure isolation, validation and
+privacy, guest limit per batch image, export content and file names, 24-hour guest deletion).
+`frontend/src/test/viewers.test.jsx` (zoom keeps the cursor point fixed, zoom limits, pan clamping, slider,
+highlight). **End-to-end in Docker:** a guest batch of 3 real UIEB images → positions 1, 2, 3 → all completed,
+100%; JSON export downloaded with the right name and content.
 
 ---
 

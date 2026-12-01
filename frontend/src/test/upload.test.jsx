@@ -1,6 +1,6 @@
 import { render } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
-import { DetectionOverlay } from "../pages/ResultPage.jsx";
+import DetectionOverlay from "../components/DetectionOverlay.jsx";
 import { validateFile } from "../pages/UploadPage.jsx";
 
 const fileOf = (name, type, bytes = 100) => new File([new Uint8Array(bytes)], name, { type });
@@ -35,7 +35,7 @@ describe("DetectionOverlay (FR2.4, FR2.5)", () => {
     expect(svg.getAttribute("viewBox")).toBe("0 0 1024 768"); // boxes use processed-image pixels
     const texts = [...svg.querySelectorAll("text")].map((t) => t.textContent);
     expect(texts).toEqual(["Echinus 94%", "Starfish 91%"]); // UI-6: never colour alone
-    const outlines = [...svg.querySelectorAll("rect")].filter((r) => r.getAttribute("fill") === "none");
+    const outlines = [...svg.querySelectorAll("rect.box")];
     expect(outlines.map((r) => r.getAttribute("stroke"))).toEqual(["#f97316", "#eab308"]); // UI-4 colours
   });
 });

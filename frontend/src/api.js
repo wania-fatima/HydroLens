@@ -125,7 +125,7 @@ export async function api(path, { auth = true, ...opts } = {}) {
  * Upload one image. fetch() cannot report upload progress, so this uses XMLHttpRequest (FR3.7).
  * Returns {promise, abort}. onProgress gets {loaded, total, percent, secondsLeft}.
  */
-export function uploadImage(file, onProgress) {
+export function uploadImage(file, onProgress, { batchId } = {}) {
   let xhr;
   let aborted = false;
   const send = (token) =>
@@ -159,6 +159,7 @@ export function uploadImage(file, onProgress) {
       xhr.onabort = () => reject(new ApiError("Upload cancelled.", -1));
       const form = new FormData();
       form.append("file", file);
+      if (batchId != null) form.append("batch_id", String(batchId));
       xhr.send(form);
     });
 
@@ -185,8 +186,20 @@ export async function fetchImageUrl(path) {
     const s = await refreshSession();
     res = await get(s.access_token);
   }
-  if (!res.ok) throw new ApiError("Could not load the image.", res.status);
+  if (!res.ok) throw new ApiError("Could not load the file. Please try again.", res.status);
   return URL.createObjectURL(await res.blob());
+}
+
+/** One-click download of an authenticated file (FR7.2, FR7.3). */
+export async function downloadFile(path, filename) {
+  const url = await fetchImageUrl(path);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 // ---------------------------------------------------------------- Module 1 actions

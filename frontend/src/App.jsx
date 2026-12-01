@@ -4,6 +4,9 @@ import { api } from "./api.js";
 import Layout from "./components/Layout.jsx";
 import { SPECIES_COLORS } from "./constants.js";
 import AuthPage from "./pages/AuthPage.jsx";
+import BatchPage from "./pages/BatchPage.jsx";
+import ComparePage from "./pages/ComparePage.jsx";
+import ExportPage from "./pages/ExportPage.jsx";
 import ResultPage from "./pages/ResultPage.jsx";
 import UploadPage from "./pages/UploadPage.jsx";
 import { Lock } from "lucide-react";
@@ -106,9 +109,10 @@ export default function App() {
         <Route index element={<Dashboard />} />
         <Route path="upload" element={<UploadPage />} />
         <Route path="results/:id" element={<ResultPage />} />
-        <Route path="results/:id/compare" element={<ComingSoon title="Compare" module="Module 5 (M5)" />} />
-        <Route path="results/:id/export" element={<ComingSoon title="Export" module="Module 6 (M7)" />} />
-        <Route path="batch" element={<ComingSoon title="Batch Processing" module="Module 4 (M4)" />} />
+        <Route path="results/:id/compare" element={<ComparePage />} />
+        <Route path="results/:id/export" element={<ExportPage />} />
+        <Route path="batch" element={<BatchPage />} />
+        <Route path="batch/:id" element={<BatchPage />} />
         <Route path="history" element={<History />} />
         <Route path="support" element={<ComingSoon title="Support" module="a later phase" />} />
       </Route>
