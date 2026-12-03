@@ -17,7 +17,8 @@ session (newest entries at the bottom of each phase; the **Current status** box 
 | Phase 1: baselines | 🟡 FUnIE-GAN trained and scored ✅; **YOLOv8 training running on Colab** (step 3) |
 | Results tables (Phase 1) | Enhancement ✅ filled in below; detection ⏳ after step 4 |
 | Web app | **M1, M2, M3, M4, M5, M7 ✅** (only M6 History left), mockup theme ✅; placeholder model (`stub-grayworld-0.1`) |
-| Tests / CI | 48 backend + 27 frontend + 5 ML tests; **GitHub Actions CI passing** ✅ |
+| Tests / CI | 48 backend + 27 frontend + 10 ML tests; **GitHub Actions CI passing** ✅ |
+| Speed/size benchmark | `scripts/benchmark.py` ✅ (branch `ml/benchmark-script`); CPU run done, **T4 run (notebook step 5) pending** |
 | Committee question (history retention) | Answered in `docs/data_retention.md` ✅; Guest 24-hour deletion implemented ✅ |
 
 **Next action (user):** let YOLOv8 finish, run step 4, send the step 4 table and YOLO curves. Click through
@@ -146,6 +147,8 @@ models in a row**: an enhancement network, then a detector. Phase 1 builds exact
 | Problem | Fix |
 |---|---|
 | `No module named 'scripts'` and `name 'RUNS' is not defined` (2026-11-29) | Setup cell had not run in that session. Every step cell now checks this and gives a clear message (commit `2b7399f`) |
+| YOLOv8 step 3 ran ~3 h on **CPU** (`torch-2.14.1+cpu CPU (Intel Xeon)`) although the runtime setting said T4 (2026-12-01) | Colab had connected a CPU-only machine. Stopped the cell, checked with `!nvidia-smi` + `torch.cuda.is_available()`, reconnected: T4 found, restarted step 3, now `CUDA:0 (Tesla T4)`. No checkpoint had been saved, so training restarted from COCO weights. **Always check the first Ultralytics line says `CUDA:0`** |
+| "Cannot connect to GPU backend ... usage limits in Colab" during YOLOv8 step 3 (2026-12-02) | Free-tier GPU quota used up (the ~3 h lost on CPU plus the GPU run). Closed the dialog (did **not** pick "Connect without GPU"). `last.pt` is saved to Drive after every epoch, so wait for the quota to come back (usually 12–24 h), then run setup + step 3 and it resumes. Other options: Kaggle (free ~30 GPU h/week) or the teammate's Colab account with the Drive folder shared |
 
 ### Results
 
@@ -185,10 +188,36 @@ models in a row**: an enhancement network, then a detector. Phase 1 builds exact
 ### Next steps
 1. (User) Finish steps 3–4 on Colab; send the step 4 table and YOLO training curves.
 2. (Claude) Record detection results; answer "does enhancement help detection?".
-3. (Claude) Add a speed/size benchmark of the baseline (params + FPS on T4), needed for FE-8.1 / PER-3/4.
+3. ✅ (Claude) Speed/size benchmark written (see below). (User) run notebook step 5 on a T4.
 4. (Claude) Phase 2: design UniMamba against the SRS (VMamba-style 2D scan, residual enhancement decoder with
    skip connections, FPN detection head, CIoU + focal loss, L1 + SSIM + perceptual loss, partial supervision).
 5. (Claude, in parallel) Phase 4 web modules, starting with M1 (registration, login, JWT, Guest role).
+
+### Speed and size benchmark (2026-12-01, branch `ml/benchmark-script`)
+`ml/scripts/benchmark.py` times every model the same way (batch 1, 640 × 640, FP16 on GPU, 50 warm-up +
+500 timed runs) and counts parameters; notebook **step 5** runs it on the T4. Rows: FUnIE-GAN, YOLOv8s
+(fused, no NMS), the two-stage baseline, + NMS rows when trained YOLO weights exist, and two **Mamba cost
+probes**: only the SS2D blocks UniMamba plans at 1/16 (192 ch × 4) and 1/32 (384 ch × 2), and the same plus
+Mamba at 1/8. The probes are not UniMamba; they time the one part whose speed is unknown, before the model
+is built. Speed does not depend on training, so untrained weights give the real numbers.
+Tests: `ml/tests/test_benchmark.py` (5 tests; runs in CI without ultralytics, YOLO rows are then skipped).
+
+**First run: laptop CPU, FP32, 640 px, 3 + 10 runs** (checks the script; PER-3 is measured on the T4):
+
+| Model | Params (M) | ms / image | FPS |
+|---|---|---|---|
+| funie_gan | 7.02 | 396 | 2.5 |
+| yolov8s | 11.13 | 173 | 5.8 |
+| two_stage | 18.15 | 620 | 1.6 |
+| mamba_planned | 6.49 | 7,202 | 0.1 |
+| mamba_if_at_1/8 | 6.77 | 16,248 | 0.1 |
+
+**Finding (raise early):** with the pure-PyTorch scan, the planned Mamba blocks alone are ~40× slower than
+all of YOLOv8s on CPU. The scan builds (B, L, d_inner, d_state) tensors and copies them in each of its log
+steps, so it is memory-bound. If the T4 run shows the same picture, options in order: (1) use the official
+`mamba_ssm` CUDA kernels on the GPU (already wired in `make_mamba`), (2) a chunked matrix-multiply scan
+(Mamba-2 "SSD" form), which is fast in plain PyTorch on CPU and GPU, (3) fewer blocks / smaller d_state.
+Also: the planned Mamba blocks are already 6.5M parameters of the 12M budget (expand = 2 at 384 channels).
 
 ### Note for the report
 The SRS says EUVP has "more than 20,000 images". That counts all EUVP images; the **paired** subsets
