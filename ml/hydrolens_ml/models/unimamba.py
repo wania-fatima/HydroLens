@@ -12,7 +12,7 @@ Layout (input 3 x H x W in [0, 1], H and W multiples of 32):
   1/2     ResNet-18 stem (ImageNet init), 64 ch      enhancement skip
   1/4     ResNet-18 layer1, 64 ch                    enhancement skip
   1/8     ResNet-18 layer2, 128 ch                   enhancement skip, detection P3
-  1/16    conv down + 4 SS2D (Mamba-2) blocks, 192   enhancement skip, detection P4
+  1/16    conv down + 2 SS2D (Mamba-2) blocks, 192   enhancement skip, detection P4
   1/32    conv down + 2 SS2D (Mamba-2) blocks, 384   enhancement start, detection P5
 
   enhancement: U-Net style decoder back to full size, predicts a correction added to the input
@@ -20,6 +20,10 @@ Layout (input 3 x H x W in [0, 1], H and W multiples of 32):
 
 Mamba is used only at 1/16 and 1/32: global context where the map is small. At 1/8 a scan is 4x
 longer and the benchmark showed it nearly doubles the cost (mamba*_if_at_1/8 rows).
+
+Depth 2 + 2 (not the 4 + 2 first planned): on the T4 the four 1/16 blocks alone took 15.8 of 28.7 ms.
+With 2 + 2 blocks and torch.compile the whole model fits the 15.4 ms budget of PER-3 with room for NMS
+(timings in progress.md, 2026-12-03). For deployment wrap the model with compile_for_inference().
 """
 from __future__ import annotations
 
@@ -156,7 +160,7 @@ class UniMamba(nn.Module):
     training batches (an enhancement batch has no boxes, a URPC batch has no clean reference).
     """
 
-    def __init__(self, nc: int = 4, pretrained: bool = True, mamba: int = 2, depths=(4, 2), neck: int = 96):
+    def __init__(self, nc: int = 4, pretrained: bool = True, mamba: int = 2, depths=(2, 2), neck: int = 96):
         super().__init__()
         self.nc = nc
         self.stem = ResNetStem(pretrained)
@@ -176,6 +180,20 @@ class UniMamba(nn.Module):
         if "detect" in tasks:
             out["det"] = self.head(self.neck(p3, p4, p5))
         return out
+
+
+def compile_for_inference(model: nn.Module, mode: str = "reduce-overhead") -> nn.Module:
+    """torch.compile for a fixed-size input on a GPU: fuses the many small Mamba-2 element-wise ops into a
+    few kernels and ("reduce-overhead") replays them as one CUDA graph. Halved UniMamba's time on the T4
+    (28.7 -> 15.4 ms at depth 4 + 2). Still plain PyTorch, no custom kernels. The first calls are slow
+    (compilation, ~1-3 min); on CPU or if compilation fails, the model is returned unchanged."""
+    if not torch.cuda.is_available():
+        return model
+    try:
+        return torch.compile(model, mode=mode)
+    except Exception as e:  # noqa: BLE001
+        print(f"torch.compile unavailable ({type(e).__name__}): running uncompiled")
+        return model
 
 
 # ---------------------------------------------------------------- boxes

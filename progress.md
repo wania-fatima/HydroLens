@@ -259,7 +259,32 @@ scan inside a 64-step chunk is a masked matrix product and only one small state 
 no (L, d_inner, d_state) tensor. Same parameter names as `mamba_ssm.Mamba2`. In SS2D (`backbone/ss2d.py`) the per-token
 projections now run once per map, only the scan sees the four orders (`Mamba2.forward_cross`, equal to four separate
 scans, tested). CPU, planned SS2D blocks at 640 px: **5,210 ms → 481 ms** (Mamba-1 → Mamba-2), and 6.49M → 4.67M params.
-T4 numbers: pending (notebook 03, step 2).
+**T4 (Kaggle, 2026-12-03, notebook 03 step 2, FP16, batch 1, 640 px, untrained weights):**
+
+| Model | Params (M) | ms / image | FPS | Share of 65 FPS budget | GPU memory (MB) |
+|---|---|---|---|---|---|
+| funie_gan | 7.02 | 7.12 | 140.4 | 46% | 159 |
+| yolov8s (no NMS) | 11.13 | 6.03 | 165.9 | 39% | 62 |
+| two_stage (no NMS) | 18.15 | 11.46 | 87.3 | 74% | 174 |
+| mamba2_planned (SS2D blocks only) | 4.67 | **20.49** (Mamba-1: 370.02) | 48.8 | 133% | 170 |
+| mamba2_if_at_1/8 | 4.88 | 38.23 | 26.2 | 248% | 298 |
+| unimamba | 7.86 | 30.15 | 33.2 | 196% | 256 |
+| unimamba + NMS | 7.86 | **31.03** | **32.2** | 202% | 202 |
+
+A2 worked: the Mamba blocks are **18× faster on the T4** (370 → 20.5 ms). But the whole UniMamba runs at 32 FPS, about
+**2× too slow** for PER-3 (31 ms vs 15.4 ms); the Mamba blocks are still two thirds of it. Training is on hold until the
+model fits the budget.
+
+**Where the time goes (T4, FP16, 640 px, untrained, depth 4 + 2, no NMS):** stem (ResNet) 2.61 ms · stage4 (4 SS2D @1/16)
+**15.82 ms** · stage5 (2 SS2D @1/32) 4.52 ms · enhancement decoder 4.19 ms · neck + head 4.12 ms · whole model 28.67 ms.
+Fewer blocks: depth 2 + 2 = 20.85 ms (7.06M), 2 + 1 = 18.73 ms (5.53M), 1 + 1 = 14.80 ms (5.13M).
+`torch.compile` of the 4 + 2 model: 15.50 ms (max-autotune-no-cudagraphs), **15.39 ms (reduce-overhead)**, about half,
+because Mamba-2's many small element-wise ops are fused and replayed as one CUDA graph.
+
+**Decision (2026-12-03): depth 2 + 2 + torch.compile** (`depths=(2, 2)` is now the default, 7.06M params;
+`compile_for_inference()` in unimamba.py; benchmark `--compile` adds "(compiled)" rows; notebook 03 uses it). 4 + 2 compiled
+sits exactly on the 15.4 ms line with no room for NMS; 2 + 2 keeps both Mamba stages (the contribution) and should land
+around 11-12 ms compiled (to be confirmed by notebook 03 step 2). torch.compile is still plain PyTorch (no custom kernels).
 
 **A1: UniMamba v1** (`hydrolens_ml/models/unimamba.py`, **7.86M params**, ~25 GMAC at 640 px):
 - backbone: ResNet-18 stem/layer1/layer2 (ImageNet init) at 1/2, 1/4, 1/8; conv down + 4 SS2D (Mamba-2) at 1/16 (192 ch); conv down + 2 SS2D at 1/32 (384 ch)

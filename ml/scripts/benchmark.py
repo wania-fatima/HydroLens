@@ -19,6 +19,8 @@ Rows:
   mamba2_if_at_1/8           the same plus Mamba at 1/8 resolution: shows why the design avoids that
   unimamba                   the whole UniMamba: enhanced image + detection outputs, without NMS
   unimamba + NMS             the same with box decoding and NMS (the full PER-3 path)
+  ... (compiled)             the same after torch.compile (--compile, GPU only): fuses the small Mamba-2 ops
+                             and replays them as a CUDA graph; how UniMamba is meant to be deployed
 
 The mamba rows are only the Mamba blocks; the unimamba rows are the full model PER-3 is about.
 
@@ -41,7 +43,7 @@ from hydrolens_ml.models.backbone.mamba import MAMBA_BACKEND
 from hydrolens_ml.models.backbone.mamba2 import MAMBA2_BACKEND
 from hydrolens_ml.models.backbone.ss2d import SS2DBlock
 from hydrolens_ml.models.enhancement.funie_gan import FUnIEGenerator
-from hydrolens_ml.models.unimamba import UniMamba, postprocess
+from hydrolens_ml.models.unimamba import UniMamba, compile_for_inference, postprocess
 
 TARGET_FPS = 65  # PER-3 / BO-4
 TARGET_PARAMS_M = 12
@@ -171,6 +173,12 @@ def run(a: argparse.Namespace) -> dict:
     add("unimamba", lambda x: um(x), img, count_params(um), f"enhance + detect, no NMS, {note}")
     add("unimamba + NMS", lambda x: postprocess(um(x)["det"]), img, count_params(um),
         f"enhance + detect + NMS, {note}")
+    if a.compile and gpu:
+        print("  compiling UniMamba (a few minutes) ...", flush=True)
+        umc = compile_for_inference(um)
+        add("unimamba (compiled)", lambda x: umc(x), img, count_params(um), f"torch.compile, no NMS, {note}")
+        add("unimamba + NMS (compiled)", lambda x: postprocess(umc(x)["det"]), img, count_params(um),
+            f"torch.compile + NMS, {note}")
 
     return {
         "date": datetime.now().isoformat(timespec="seconds"),
@@ -214,6 +222,7 @@ def main(argv: list[str] | None = None) -> dict:
     p.add_argument("--cpu", action="store_true", help="time on CPU even if a GPU is present (POR-3)")
     p.add_argument("--unimamba", type=Path, help="trained UniMamba best.pt (else untrained: same speed, "
                    "but NMS time depends on how many boxes a trained model keeps)")
+    p.add_argument("--compile", action="store_true", help="also time UniMamba after torch.compile (GPU)")
     p.add_argument("--skip-mamba1", action="store_true", help="leave out the slow old Mamba-1 row")
     a = p.parse_args(argv)
     if a.imgsz % 32:

@@ -57,6 +57,7 @@ def parse_args(argv=None):
     p.add_argument("--w-enh", type=float, default=1.0)
     p.add_argument("--uncertainty", action="store_true", help="learn the task weights (ablation)")
     p.add_argument("--mamba", type=int, default=2, choices=(1, 2))
+    p.add_argument("--depths", type=int, nargs=2, default=[2, 2], help="SS2D blocks at 1/16 and 1/32")
     p.add_argument("--no-pretrained", action="store_true", help="random init for the ResNet-18 stem")
     p.add_argument("--no-vgg", action="store_true", help="drop the VGG perceptual loss (faster, ablation)")
     p.add_argument("--workers", type=int, default=2)
@@ -122,7 +123,7 @@ def main(argv=None):
                                   drop_last=True, pin_memory=device == "cuda"))
     enh_val_dl = DataLoader(enh_val, 8, num_workers=a.workers)
 
-    config = {"nc": len(paths.SPECIES), "mamba": a.mamba}
+    config = {"nc": len(paths.SPECIES), "mamba": a.mamba, "depths": list(a.depths)}
     model = UniMamba(**config, pretrained=not a.no_pretrained).to(device)
     det_loss, enh_loss = DetectionLoss(model.nc), EnhancementLoss(vgg=not a.no_vgg).to(device)
     uw = UncertaintyWeighting(2).to(device) if a.uncertainty else None
