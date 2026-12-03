@@ -9,13 +9,14 @@ session (newest entries at the bottom of each phase; the **Current status** box 
 
 ---
 
-## Current status (updated 2026-12-03)
+## Current status (updated 2026-12-04)
 
 | Item | State |
 |---|---|
 | Phase 0: foundation | ✅ Done |
 | Phase 1: baselines | ✅ FUnIE-GAN, YOLOv8s (80 epochs), detection scores and T4 benchmark all done (2026-12-03) |
-| Phase 3: UniMamba | 🟡 model, fast Mamba-2 scan, losses, training/eval scripts and Kaggle notebook 03 built (branch `ml/unimamba`, 2026-12-03); T4 speed check + training ⏳ |
+| Phase 2: UniMamba model | 🟡 model, fast Mamba-2 scan, losses, training/eval scripts and Kaggle notebook 03 built (branch `ml/unimamba`, 2026-12-03); **T4 speed check ✅ (75.5 FPS with NMS, 7.06M params: PER-3 met)**; training ⏳ |
+| Phase 3: evaluation | ⏳ after UniMamba training (UniMamba vs. baseline, ablations, failure cases) |
 | Results tables (Phase 1) | Enhancement ✅, detection ✅ and speed/size ✅ filled in below — **Phase 1 results complete** |
 | Web app | **All 7 modules ✅** (M6 History + retention rules done 2026-12-03), mockup theme ✅; placeholder model (`stub-grayworld-0.1`) |
 | Tests / CI | 64 backend + 40 frontend + 32 ML tests; **GitHub Actions CI passing** ✅ |
@@ -25,7 +26,8 @@ session (newest entries at the bottom of each phase; the **Current status** box 
 **Next action (user):** set up Kaggle (steps at the top of `ml/notebooks/02_kaggle_baselines.ipynb`), Save & Run All,
 send the results cell. Click through
 Upload → Result (try Before / After) → Compare → Export, and Batch Processing, at http://localhost:3000.
-**Next action (Claude):** UniMamba design (Phase 2), starting with the Mamba speed question from the benchmark.
+**Next action (user):** run notebook 03 step 3 (UniMamba training) on Kaggle and send the results cell.
+**Next action (Claude):** Phase 3 evaluation once UniMamba is trained; plug the trained model into the web app.
 
 ---
 
@@ -34,8 +36,8 @@ Upload → Result (try Before / After) → Compare → Export, and Batch Process
 | Phase | Goal | SRS items | Status |
 |---|---|---|---|
 | 0 | Foundation: backend, database, frontend shell, Docker, datasets, Colab GPU | SI-1–SI-4, POR-1 | ✅ |
-| 1 | Two-stage baseline: FUnIE-GAN + YOLOv8, fixed evaluation protocol | FE-3b.5, BO-9 | 🟡 |
-| 2 | UniMamba model: shared VMamba-style backbone (2D selective scan) + enhancement decoder + FPN detection head, partial-supervision multi-task training | Module 3/3a/3b, BO-1–BO-4 | ⏳ |
+| 1 | Two-stage baseline: FUnIE-GAN + YOLOv8, fixed evaluation protocol | FE-3b.5, BO-9 | ✅ |
+| 2 | UniMamba model: shared VMamba-style backbone (2D selective scan) + enhancement decoder + FPN detection head, partial-supervision multi-task training | Module 3/3a/3b, BO-1–BO-4 | 🟡 built, speed target met; training ⏳ |
 | 3 | Evaluation: UniMamba vs baseline (accuracy, params, FPS), ablations, failure cases | Module 8, BO-7, BO-9–BO-11 | ⏳ |
 | 4 | Web platform: auth + roles (M1), upload (M3), dashboard (M2), batch queue (M4), comparison viewer (M5), history (M6), export (M7) | Modules 1, 2, 4–7, FR1–FR7 | ✅ all modules (real model plugs in after Phase 2) |
 | 5 | Non-functional checks (REL, USE, PER, SEC, POR), deployment guide, report, viva | Ch. 2.3 | ⏳ |
@@ -110,7 +112,7 @@ Note: echinus has ~4× more boxes than the other classes (class imbalance), so p
 
 ---
 
-## Phase 1: Baselines 🟡 (started 2026-11-29)
+## Phase 1: Baselines ✅ (2026-11-29 → 2026-12-03)
 
 ### Why baselines
 The report must show that UniMamba beats established methods. The usual approach is **two separate
@@ -201,7 +203,7 @@ What this shows:
 1. ✅ Steps 3–4 done (YOLO finished on Colab, step 4 run on Kaggle 2026-12-03).
 2. ✅ Detection results recorded: enhancement-first *hurts* detection (78.7% → 42.7%). Raise the 78% target with the supervisor.
 3. ✅ Speed/size benchmark written and run on the Kaggle T4 (2026-12-03). Next: make the Mamba scan fast (see benchmark finding).
-4. 🟡 (Claude) Phase 2/3: UniMamba built on branch `ml/unimamba` (2026-12-03, see "UniMamba v1" below); (User) push the branch, run `03_kaggle_unimamba.ipynb`. Original plan: design UniMamba against the SRS (VMamba-style 2D scan, residual enhancement decoder with
+4. 🟡 (Claude) Phase 2: UniMamba built on branch `ml/unimamba` (2026-12-03, see "UniMamba v1" below); (User) push the branch, run `03_kaggle_unimamba.ipynb`. Original plan: design UniMamba against the SRS (VMamba-style 2D scan, residual enhancement decoder with
    skip connections, FPN detection head, CIoU + focal loss, L1 + SSIM + perceptual loss, partial supervision).
 5. (Claude, in parallel) Phase 4 web modules, starting with M1 (registration, login, JWT, Guest role).
 
@@ -251,7 +253,7 @@ What this shows:
   budget (~57× slower than YOLOv8s). The scan must change before UniMamba is built. Next: add a chunked (Mamba-2 SSD style)
   scan and try the `mamba_ssm` CUDA kernels on Kaggle, add both as benchmark rows, and pick the design from those numbers.
 
-### UniMamba v1 + fast Mamba (2026-12-03, branch `ml/unimamba`, not committed yet)
+### UniMamba v1 + fast Mamba (2026-12-03, branch `ml/unimamba`, commits `f45e5d6`, `01c7f7c`)
 Chosen from the "stand out" list: **A2** (a fast Mamba in plain PyTorch) and **A1** (enhancement that does not hurt detection).
 
 **A2: Mamba-2 / SSD scan** (`hydrolens_ml/models/backbone/mamba2.py`). Mamba-2 has one scalar decay per head, so the
@@ -285,6 +287,20 @@ because Mamba-2's many small element-wise ops are fused and replayed as one CUDA
 `compile_for_inference()` in unimamba.py; benchmark `--compile` adds "(compiled)" rows; notebook 03 uses it). 4 + 2 compiled
 sits exactly on the 15.4 ms line with no room for NMS; 2 + 2 keeps both Mamba stages (the contribution) and should land
 around 11-12 ms compiled (to be confirmed by notebook 03 step 2). torch.compile is still plain PyTorch (no custom kernels).
+
+**Confirmed on the T4 (notebook 03 step 2, 2026-12-03, depth 2 + 2, untrained weights, FP16, batch 1, 640 px):**
+
+| Model | Params (M) | ms / image | FPS | Share of 65 FPS budget |
+|---|---|---|---|---|
+| two_stage (FUnIE-GAN -> YOLOv8s, no NMS, not compiled) | 18.15 | 13.44 | 74.4 | 87% |
+| unimamba (not compiled) | 7.06 | 23.40 | 42.7 | 152% |
+| unimamba + NMS (not compiled) | 7.06 | 23.67 | 42.3 | 154% |
+| unimamba (compiled) | 7.06 | 12.58 | 79.5 | 82% |
+| **unimamba + NMS (compiled)** | **7.06** | **13.24** | **75.5** | **86%** |
+
+**PER-3 met: 75.5 FPS with NMS (> 65) and 7.06M params (< 12M)**, 2.2 ms under budget. Caveats for the report: the NMS time
+is with untrained weights (re-measure in step 6 with best.pt); the baselines were not compiled (a fair "both compiled"
+row can be added later); Kaggle T4 timings varied ~10% between sessions (FUnIE 7.1 vs 8.2 ms). Next: train (step 3).
 
 **A1: UniMamba v1** (`hydrolens_ml/models/unimamba.py`, **7.86M params**, ~25 GMAC at 640 px):
 - backbone: ResNet-18 stem/layer1/layer2 (ImageNet init) at 1/2, 1/4, 1/8; conv down + 4 SS2D (Mamba-2) at 1/16 (192 ch); conv down + 2 SS2D at 1/32 (384 ch)
@@ -335,7 +351,7 @@ we train on have 11,435 pairs. Use the paired number when describing training da
 
 ---
 
-## Phase 4: Web platform 🟡 (started 2026-12-01)
+## Phase 4: Web platform ✅ (2026-12-01 → 2026-12-03)
 
 ### M1: User Session Management ✅ (2026-12-01): Module 1, FR1.1–FR1.6
 **Backend** (`backend/app/`)
