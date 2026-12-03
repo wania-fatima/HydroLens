@@ -9,19 +9,20 @@ session (newest entries at the bottom of each phase; the **Current status** box 
 
 ---
 
-## Current status (updated 2026-12-01)
+## Current status (updated 2026-12-03)
 
 | Item | State |
 |---|---|
 | Phase 0: foundation | ✅ Done |
-| Phase 1: baselines | 🟡 FUnIE-GAN trained and scored ✅; **YOLOv8 training running on Colab** (step 3) |
+| Phase 1: baselines | 🟡 FUnIE-GAN trained and scored ✅; YOLOv8 paused (Colab GPU quota); **moving to Kaggle** (`02_kaggle_baselines.ipynb`) |
 | Results tables (Phase 1) | Enhancement ✅ filled in below; detection ⏳ after step 4 |
 | Web app | **M1, M2, M3, M4, M5, M7 ✅** (only M6 History left), mockup theme ✅; placeholder model (`stub-grayworld-0.1`) |
-| Tests / CI | 48 backend + 27 frontend + 10 ML tests; **GitHub Actions CI passing** ✅ |
+| Tests / CI | 48 backend + 27 frontend + 15 ML tests; **GitHub Actions CI passing** ✅ |
 | Speed/size benchmark | `scripts/benchmark.py` ✅ (branch `ml/benchmark-script`); CPU run done, **T4 run (notebook step 5) pending** |
 | Committee question (history retention) | Answered in `docs/data_retention.md` ✅; Guest 24-hour deletion implemented ✅ |
 
-**Next action (user):** let YOLOv8 finish, run step 4, send the step 4 table and YOLO curves. Click through
+**Next action (user):** set up Kaggle (steps at the top of `ml/notebooks/02_kaggle_baselines.ipynb`), Save & Run All,
+send the results cell. Click through
 Upload → Result (try Before / After) → Compare → Export, and Batch Processing, at http://localhost:3000.
 **Next action (Claude):** M6 History (with the retention rules), then UniMamba design (Phase 2).
 
@@ -218,6 +219,29 @@ steps, so it is memory-bound. If the T4 run shows the same picture, options in o
 `mamba_ssm` CUDA kernels on the GPU (already wired in `make_mamba`), (2) a chunked matrix-multiply scan
 (Mamba-2 "SSD" form), which is fast in plain PyTorch on CPU and GPU, (3) fewer blocks / smaller d_state.
 Also: the planned Mamba blocks are already 6.5M parameters of the 12M budget (expand = 2 at 384 channels).
+
+### Moving training to Kaggle (2026-12-03)
+**Why:** the free Colab GPU quota ran out during YOLOv8 step 3 (see Problems). Kaggle gives ~30 free T4 hours a
+week and can run a notebook in the background for up to 12 h ("Save & Run All"), so the tab need not stay open.
+
+**What was built (branch `ml/benchmark-script`):**
+| Piece | What it does |
+|---|---|
+| `ml/notebooks/02_kaggle_baselines.ipynb` | Kaggle twin of the Colab notebook with one-time setup steps at the top: setup → continue YOLOv8 → progress → step 4 (only when training is finished) → step 5 benchmark → all results tables in one cell |
+| `ml/scripts/kaggle_setup.py` | Kaggle has no Drive. Finds the datasets under `/kaggle/input` at any depth (unpacked, or `raw.zip` left packed) and links them as `<data>/raw`; copies earlier runs (from the uploaded Drive `runs` folder **or** an earlier notebook version's output) into `/kaggle/working/runs`, always taking the copy with the most epochs and never replacing a run with an older copy |
+| `train_yolo.py`: cross-machine resume | `last.pt` stores the dataset file and output folder of the machine that started the run (`/content/...`). On resume the script now passes this machine's `data` and `save_dir`, so a Colab run continues on Kaggle (and back) |
+| `train_yolo.py --max-hours` | Stops right after `last.pt` is saved once the limit has passed, so the checkpoint stays resumable (Kaggle kills sessions at 12 h; the notebook uses 10.5 h). It does not interrupt a run that is ending anyway |
+| `train_yolo.py`: finished runs | Ultralytics marks a finished run with `epoch = -1` in `last.pt`; the script now says "already finished" instead of crashing on "nothing to resume", so Run All is safe to repeat |
+
+**Tests:** `ml/tests/test_kaggle.py` (5): finding datasets at any depth, unpacked and zipped data, a clear error
+when no dataset is attached, picking the furthest run copy and never going backwards, and one **end-to-end
+move**: a tiny YOLOv8n run is started under machine-A paths, stopped after epoch 1, copied to machine-B paths
+with A deleted, paused by `--max-hours` after epoch 2, then finished; nothing is written back to A,
+`results.csv` continues, and a further run reports "already finished". All 15 ML tests pass locally (the
+symlink test is skipped on Windows and runs in CI on Linux).
+
+**Note:** if training later goes back to Colab, upload the newer `yolov8s_urpc` folder from the Kaggle output
+to Drive first; the resume logic works in both directions.
 
 ### Note for the report
 The SRS says EUVP has "more than 20,000 images". That counts all EUVP images; the **paired** subsets
