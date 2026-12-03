@@ -1,7 +1,8 @@
 // Mockup M6: Processing History and Archive (FR6.1-FR6.3), Researchers only (FR1.5).
 // Retention extras (docs/data_retention.md): storage use with an 80% warning, delete an item,
 // export the whole history as a ZIP. Items whose enhanced image left the cache are rebuilt on View.
-import { Archive, CheckCircle2, Eye, Loader2, Search, Trash2, UploadCloud } from "lucide-react";
+// Level-up: tick several cards to export or delete them together.
+import { Archive, CheckCircle2, Eye, Loader2, Search, Trash2, UploadCloud, X } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import { api, downloadFile } from "../api.js";
@@ -51,7 +52,7 @@ function useDebounced(value, ms = 300) {
   return v;
 }
 
-export function HistoryCard({ item, onDelete }) {
+export function HistoryCard({ item, onDelete, selected = false, onToggle }) {
   const thumb = useAuthImage(item.thumbnail_url);
   const [confirming, setConfirming] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -70,8 +71,14 @@ export function HistoryCard({ item, onDelete }) {
   }
 
   return (
-    <article className="h-card" aria-label={item.file_name}>
+    <article className={`h-card${selected ? " is-selected" : ""}`} aria-label={item.file_name}>
       <div className="h-thumb">
+        {onToggle && (
+          <label className="h-check" title="Select">
+            <input type="checkbox" checked={selected} onChange={() => onToggle(item)}
+                   aria-label={`Select ${item.file_name}`} />
+          </label>
+        )}
         {thumb.url ? <img src={thumb.url} alt="" /> : <span className="h-thumb-ph" aria-hidden="true" />}
       </div>
       <div className="h-body">
@@ -165,6 +172,9 @@ export default function HistoryPage() {
   const [notice, setNotice] = useState("");
   const [usage, setUsage] = useState(null);
   const [exporting, setExporting] = useState(false);
+  const [selected, setSelected] = useState(() => new Map()); // id -> item
+  const [confirmBulk, setConfirmBulk] = useState(false);
+  const [bulkBusy, setBulkBusy] = useState("");
   const request = useRef(0);
   const isGuest = session?.role === "guest";
 
@@ -187,6 +197,8 @@ export default function HistoryPage() {
 
   useEffect(() => {
     if (!isGuest) load(1, true);
+    setSelected(new Map());
+    setConfirmBulk(false);
   }, [load, isGuest]);
   useEffect(() => {
     if (!isGuest) refreshUsage();
@@ -198,10 +210,66 @@ export default function HistoryPage() {
     try {
       await api(`/history/${item.id}`, { method: "DELETE" });
       setData((d) => ({ ...d, items: d.items.filter((i) => i.id !== item.id), total: d.total - 1 }));
+      setSelected((prev) => {
+        const next = new Map(prev);
+        next.delete(item.id);
+        return next;
+      });
       setNotice(`${item.file_name} was deleted.`);
       refreshUsage();
     } catch (e) {
       setError(e.message);
+    }
+  }
+
+  function toggle(item) {
+    setConfirmBulk(false);
+    setSelected((prev) => {
+      const next = new Map(prev);
+      if (next.has(item.id)) next.delete(item.id);
+      else next.set(item.id, item);
+      return next;
+    });
+  }
+
+  function selectAllShown() {
+    setSelected(new Map(data.items.map((i) => [i.id, i])));
+  }
+
+  async function exportSelected() {
+    setBulkBusy("export");
+    setNotice("");
+    setError("");
+    try {
+      const day = new Date().toISOString().slice(0, 10).replaceAll("-", "");
+      await downloadFile(`/api/v1/history/export?ids=${[...selected.keys()].join(",")}`, `hydrolens_selection_${day}.zip`);
+      setNotice(`${selected.size} item${selected.size === 1 ? "" : "s"} downloaded as a ZIP file.`);
+    } catch (e) {
+      setError(e.message);
+    } finally {
+      setBulkBusy("");
+    }
+  }
+
+  async function deleteSelected() {
+    setBulkBusy("delete");
+    setNotice("");
+    setError("");
+    try {
+      const res = await api("/history/delete", { body: { ids: [...selected.keys()] } });
+      const gone = new Set(res.deleted);
+      setData((d) => ({ ...d, items: d.items.filter((i) => !gone.has(i.id)), total: d.total - gone.size }));
+      setSelected(new Map([...selected].filter(([id]) => !gone.has(id))));
+      setNotice(`${gone.size} item${gone.size === 1 ? " was" : "s were"} deleted.`);
+      if (res.skipped.length) {
+        setError(res.skipped.map((s) => `${selected.get(s.id)?.file_name || s.id}: ${s.reason}`).join(" "));
+      }
+      refreshUsage();
+    } catch (e) {
+      setError(e.message);
+    } finally {
+      setBulkBusy("");
+      setConfirmBulk(false);
     }
   }
 
@@ -277,8 +345,41 @@ export default function HistoryPage() {
         </section>
       )}
 
+      {selected.size > 0 && (
+        <div className="bulk-bar" role="toolbar" aria-label="Selected items">
+          <b>{selected.size} selected</b>
+          {selected.size < data.items.length && (
+            <button className="btn btn-sm btn-dark" onClick={selectAllShown}>Select all {data.items.length} shown</button>
+          )}
+          <span className="grow" />
+          {confirmBulk ? (
+            <>
+              <span className="small">Delete {selected.size} item{selected.size === 1 ? "" : "s"} and their results?</span>
+              <button className="btn btn-sm btn-danger" onClick={deleteSelected} disabled={!!bulkBusy}>
+                {bulkBusy === "delete" ? <Loader2 size={14} className="spin" /> : <Trash2 size={14} />} Delete
+              </button>
+              <button className="btn btn-sm btn-dark" onClick={() => setConfirmBulk(false)} disabled={!!bulkBusy}>Cancel</button>
+            </>
+          ) : (
+            <>
+              <button className="btn btn-sm btn-dark" onClick={exportSelected} disabled={!!bulkBusy}>
+                {bulkBusy === "export" ? <Loader2 size={14} className="spin" /> : <Archive size={14} />} Export selected
+              </button>
+              <button className="btn btn-sm btn-danger" onClick={() => setConfirmBulk(true)} disabled={!!bulkBusy}>
+                <Trash2 size={14} /> Delete selected
+              </button>
+              <button className="icon-btn" onClick={() => setSelected(new Map())} aria-label="Clear selection" title="Clear selection">
+                <X size={16} />
+              </button>
+            </>
+          )}
+        </div>
+      )}
+
       <div className="history-grid">
-        {data.items.map((item) => <HistoryCard key={item.id} item={item} onDelete={remove} />)}
+        {data.items.map((item) => (
+          <HistoryCard key={item.id} item={item} onDelete={remove} selected={selected.has(item.id)} onToggle={toggle} />
+        ))}
       </div>
 
       {loading && <p className="muted center"><Loader2 size={16} className="spin" /> Loading history…</p>}

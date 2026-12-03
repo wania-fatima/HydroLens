@@ -1,8 +1,10 @@
 import { useEffect, useState } from "react";
 import { Navigate, Route, Routes, useLocation } from "react-router-dom";
 import { api } from "./api.js";
+import HistoryStats from "./components/HistoryStats.jsx";
 import Layout from "./components/Layout.jsx";
 import { SPECIES_COLORS } from "./constants.js";
+import AccountPage from "./pages/AccountPage.jsx";
 import AuthPage from "./pages/AuthPage.jsx";
 import BatchPage from "./pages/BatchPage.jsx";
 import ComparePage from "./pages/ComparePage.jsx";
@@ -35,6 +37,7 @@ function Dashboard() {
     <>
       <h1>Welcome, {name}</h1>
       <p className="muted">Upload an underwater image to enhance it and detect marine species.</p>
+      {session?.role === "researcher" && <HistoryStats />}
       <div className="grid-2">
         <section className="card">
           <h2>System status</h2>
@@ -96,6 +99,7 @@ export default function App() {
         <Route path="batch" element={<BatchPage />} />
         <Route path="batch/:id" element={<BatchPage />} />
         <Route path="history" element={<HistoryPage />} />
+        <Route path="account" element={<AccountPage />} />
         <Route path="support" element={<ComingSoon title="Support" module="a later phase" />} />
       </Route>
       <Route path="*" element={<Navigate to="/" replace />} />

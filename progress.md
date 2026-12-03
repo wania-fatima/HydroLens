@@ -17,7 +17,7 @@ session (newest entries at the bottom of each phase; the **Current status** box 
 | Phase 1: baselines | 🟡 FUnIE-GAN trained and scored ✅; YOLOv8 paused (Colab GPU quota); **moving to Kaggle** (`02_kaggle_baselines.ipynb`) |
 | Results tables (Phase 1) | Enhancement ✅ filled in below; detection ⏳ after step 4 |
 | Web app | **All 7 modules ✅** (M6 History + retention rules done 2026-12-03), mockup theme ✅; placeholder model (`stub-grayworld-0.1`) |
-| Tests / CI | 59 backend + 35 frontend + 15 ML tests; **GitHub Actions CI passing** ✅ |
+| Tests / CI | 64 backend + 40 frontend + 15 ML tests; **GitHub Actions CI passing** ✅ |
 | Speed/size benchmark | `scripts/benchmark.py` ✅ (branch `ml/benchmark-script`); CPU run done, **T4 run (notebook step 5) pending** |
 | Committee question (history retention) | Answered in `docs/data_retention.md` ✅; Guest 24-hour deletion implemented ✅ |
 
@@ -449,6 +449,21 @@ images, delete, Guest 403; screenshot of the page checked against mockup M6.
 **Problem met:** a scripted edit silently failed to add the `HistoryPage` import in `App.jsx`; the unit tests
 passed because they render the page directly, but the real app showed a blank screen. Found with the headless-Chrome
 screenshot; fixed, and the new routing test now catches it.
+
+### M6 level-ups (approved by the user, 2026-12-03)
+| Upgrade | How |
+|---|---|
+| **Delete my account** (the retention design promised it) | `DELETE /auth/me` with the password again: deletes every image, result, file, batch and session, clears the refresh cookie, frees the username. Wrong password → 403 (the session stays) and counts toward the same 5-try lockout as sign-in; refused (409) while images are still queued. `pages/AccountPage.jsx` (`/account`, opened by clicking the name on the sidebar user card): account details, history size, a link to export first, and a danger zone that needs the password **and** a tick-box. Afterwards the sign-in screen says the account was deleted |
+| **Dashboard statistics** | `GET /history/stats`: processed / enhanced / failed counts, total detections, average confidence, detections per species (all four, zeros included), images per day for the last 30 days. `components/HistoryStats.jsx` on the Researcher Dashboard: 4 stat tiles, **detections per species** as horizontal bars, each with its name and count (the SRS species colours are fixed by UI-4; the palette check showed orange/green are close for colour-blind readers, so identity is never colour alone), and **images per day** as a column chart (one series, no legend, clean axis ticks, hover or keyboard focus shows the value). Both charts have a "Show as table" view |
+| **Select several cards** | Tick boxes on the cards (appear on hover, stay once something is selected); a sticky bar: "N selected", Select all shown, **Export selected** (`GET /history/export?ids=…`, a ZIP with only those items) and **Delete selected** with a confirmation (`POST /history/delete`; other users' ids look like missing ones (SEC-1), queued items are skipped with a reason, one bad id never blocks the rest) |
+
+**Tests:** 5 backend (bulk delete with others'/busy/duplicate/unknown ids, selected export never includes another
+user's items and rejects bad id lists, stats numbers and the 30-day window, account deletion removes everything
+and frees the username, wrong password/Guest/queue/lockout rules) and 5 frontend (axis ticks, species bars
+labelled, chart tooltip on keyboard focus, multi-select delete with a skipped item, account deletion flow).
+**In Docker (PostgreSQL):** stats, selected export, bulk delete, wrong password 403, account deleted, login
+afterwards 401. Screenshots of Dashboard, History with a selection, and Account checked. The test account used for
+the end-to-end checks was deleted with the new endpoint, so no test data is left in the local database.
 
 ---
 

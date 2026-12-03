@@ -173,6 +173,7 @@ export default function AuthPage() {
           <li>Species detection</li>
           <li>Unified model architecture</li>
         </ul>
+        {location.state?.notice && <p className="msg msg-ok" role="status">{location.state.notice}</p>}
         <div className="hero-art"><HeroScene /></div>
       </section>
       <div className="auth-cards">

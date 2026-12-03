@@ -55,7 +55,9 @@ export default function Layout() {
             <div className="user-row">
               <div className="avatar" aria-hidden="true">{isGuest ? "G" : initials(session?.user?.username)}</div>
               <div className="user-meta">
-                <strong>{isGuest ? "Guest" : session?.user?.username}</strong>
+                <NavLink to="/account" className="user-link" title="Account">
+                  <strong>{isGuest ? "Guest" : session?.user?.username}</strong>
+                </NavLink>
                 <small>{isGuest ? "Active Session" : "Researcher"}</small>
               </div>
               {isGuest && <span className="badge">Guest</span>}

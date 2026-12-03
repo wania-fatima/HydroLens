@@ -6,6 +6,7 @@ POST /auth/guest      continue as Guest (no account)                   FR1.3
 POST /auth/refresh    new access token from the refresh cookie         FR1.6
 POST /auth/logout     revoke the refresh token on the server           FR1.4
 GET  /auth/me         who am I (role decides which features show)      FR1.5
+DELETE /auth/me       delete the account and ALL of its data            FR6.5 (docs/data_retention.md)
 
 Token handling:
   access token   returned in the JSON body; the frontend keeps it in memory only
@@ -23,7 +24,11 @@ from sqlalchemy.orm import Session
 from app.config import get_settings
 from app.database import get_db
 from app.deps import get_principal
-from app.models import RefreshToken, Role, User
+from pydantic import BaseModel, Field
+
+from app import worker
+from app.deps import require_researcher
+from app.models import Batch, Image, ImageStatus, RefreshToken, Role, User
 from app.ratelimit import FailureLimiter
 from app.schemas.auth import LoginRequest, RegisterRequest, SessionOut, UserOut
 from app.security import (DUMMY_HASH, REFRESH, Principal, TokenError, create_access_token,
@@ -178,6 +183,45 @@ def logout(response: Response, db: Session = Depends(get_db),
         db.execute(update(RefreshToken).where(RefreshToken.jti == jti, RefreshToken.revoked_at.is_(None))
                    .values(revoked_at=_now()))
         db.commit()
+    return response
+
+
+class DeleteAccountRequest(BaseModel):
+    password: str = Field(min_length=1, max_length=128)
+
+
+@router.delete("/me", status_code=status.HTTP_204_NO_CONTENT)
+def delete_account(body: DeleteAccountRequest, response: Response, p: Principal = Depends(require_researcher),
+                   db: Session = Depends(get_db)):
+    """Delete the Researcher's account, every image, result, file, batch and session. Needs the password
+    again, so an unattended signed-in browser cannot do it; wrong guesses count toward the lockout."""
+    key = f"delete:{p.user_id}"
+    wait = account_limiter.retry_after(key)
+    if wait:
+        raise _too_many(wait)
+    user = db.get(User, p.user_id)
+    if not verify_password(body.password, user.password_hash):
+        account_limiter.fail(key)
+        # 403, not 401: the session is fine, only the confirmation was wrong
+        raise HTTPException(status.HTTP_403_FORBIDDEN, detail="Incorrect password. Your account was not deleted.")
+    account_limiter.reset(key)
+    busy = db.scalar(select(func.count()).select_from(Image).where(
+        Image.user_id == user.id, Image.status.in_([ImageStatus.QUEUED, ImageStatus.PROCESSING])))
+    if busy:
+        raise HTTPException(status.HTTP_409_CONFLICT,
+                            detail=f"{busy} of your images are still being processed. Please wait until they "
+                                   "finish, then delete your account.")
+    images = db.scalars(select(Image).where(Image.user_id == user.id)).all()
+    for img in images:
+        worker.delete_image(db, img)
+    db.flush()
+    db.query(Batch).filter(Batch.user_id == user.id).delete()
+    db.query(RefreshToken).filter(RefreshToken.user_id == user.id).delete()
+    db.delete(user)
+    db.commit()
+    worker.log.info("Account deleted: user_id=%s with %d image(s)", p.user_id, len(images))  # REL-4
+    response.status_code = status.HTTP_204_NO_CONTENT
+    _clear_refresh_cookie(response)
     return response
 
 

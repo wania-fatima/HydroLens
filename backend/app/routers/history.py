@@ -4,7 +4,9 @@ GET    /history              the caller's processed images, newest first, page b
                              ?page=1&page_size=24&status=all|completed|failed|in_progress&q=reef
 GET    /history/usage        storage used, the quota, and the retention rules             FR6.6
 DELETE /history/{id}         delete one item and all of its files                         FR6.5
-GET    /history/export       the whole history as a ZIP (JSON + images)                   FR6.5
+GET    /history/export       the whole history as a ZIP (JSON + images); ?ids=1,2 for some   FR6.5
+POST   /history/delete       delete several items at once {"ids": [...]}                  FR6.5
+GET    /history/stats        totals, detections per species, images per day (Dashboard)
 Opening an item (FR6.3) uses the existing result endpoints: GET /images/{id} and its files.
 
 Researchers only: Guests have no history (FR1.5) and get 403. Each user sees only their own items;
@@ -15,12 +17,12 @@ import os
 import tempfile
 import zipfile
 from collections import Counter
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from math import ceil
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fastapi.responses import FileResponse, Response
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session, selectinload
 from starlette.background import BackgroundTask
@@ -29,7 +31,8 @@ from app import storage, worker
 from app.config import get_settings
 from app.database import get_db
 from app.deps import require_researcher
-from app.models import Image, ImageStatus, User
+from app.models import Image, ImageStatus, Result, User
+from app.schemas.inference import SPECIES
 from app.routers.images import _aware, _owned, _url, download_name, export_payload
 from app.security import Principal
 
@@ -128,6 +131,72 @@ def usage(p: Principal = Depends(require_researcher), db: Session = Depends(get_
                  original_retention_days=settings.original_retention_days)
 
 
+class Stats(BaseModel):
+    processed: int  # every image sent for processing
+    completed: int
+    failed: int
+    detections: int
+    avg_confidence: float | None
+    species: dict[str, int]  # all four species, zeros included, in the fixed order
+    daily: list[dict]  # [{"date": "2026-12-03", "count": 2}] for the last `days` days, oldest first
+    days: int
+
+
+@router.get("/stats", response_model=Stats)
+def stats(days: int = Query(30, ge=7, le=365), p: Principal = Depends(require_researcher),
+          db: Session = Depends(get_db)):
+    """What the Researcher Dashboard shows. Counts by status in SQL; detections per species from the
+    stored results; the day histogram in UTC days."""
+    mine = (Image.user_id == p.user_id, Image.status.in_(IN_HISTORY))
+    by_status = dict(db.execute(select(Image.status, func.count()).where(*mine).group_by(Image.status)).all())
+    species = Counter({name: 0 for name in SPECIES})
+    n_det, conf_sum = 0, 0.0
+    for dets in db.scalars(select(Result.detections).join(Image).where(Image.user_id == p.user_id)):
+        for d in dets:
+            species[d["class_name"]] += 1
+            conf_sum += d["confidence"]
+            n_det += 1
+    today = datetime.now(timezone.utc).date()
+    first = today - timedelta(days=days - 1)
+    per_day = Counter(_aware(t).date() for t in db.scalars(select(Image.created_at).where(
+        *mine, Image.created_at >= datetime(first.year, first.month, first.day, tzinfo=timezone.utc))))
+    daily = [{"date": (first + timedelta(i)).isoformat(), "count": per_day.get(first + timedelta(i), 0)}
+             for i in range(days)]
+    return Stats(processed=sum(by_status.values()), completed=by_status.get(ImageStatus.COMPLETED, 0),
+                 failed=by_status.get(ImageStatus.FAILED, 0), detections=n_det,
+                 avg_confidence=round(conf_sum / n_det, 4) if n_det else None,
+                 species={name: species[name] for name in SPECIES}, daily=daily, days=days)
+
+
+class BulkDelete(BaseModel):
+    ids: list[int] = Field(min_length=1, max_length=500)
+
+
+class BulkResult(BaseModel):
+    deleted: list[int]
+    skipped: list[dict]  # [{"id": 3, "reason": "..."}]
+
+
+@router.post("/delete", response_model=BulkResult)
+def delete_many(body: BulkDelete, p: Principal = Depends(require_researcher), db: Session = Depends(get_db)):
+    """Delete several items. Items that are not the caller's look the same as missing ones (SEC-1);
+    items still in the queue are skipped with a reason. One bad id never blocks the others."""
+    deleted, skipped = [], []
+    for image_id in dict.fromkeys(body.ids):  # unique, order kept
+        img = db.get(Image, image_id)
+        if img is None or img.user_id != p.user_id:
+            skipped.append({"id": image_id, "reason": "Not found."})
+        elif img.status in (ImageStatus.QUEUED, ImageStatus.PROCESSING):
+            skipped.append({"id": image_id, "reason": "Still in the processing queue."})
+        else:
+            worker.delete_image(db, img)
+            deleted.append(image_id)
+    db.commit()
+    if deleted:
+        worker.log.info("History: user_id=%s deleted %d image(s): %s", p.user_id, len(deleted), deleted)
+    return BulkResult(deleted=deleted, skipped=skipped)
+
+
 @router.delete("/{image_id}", status_code=status.HTTP_204_NO_CONTENT)
 def delete_item(image_id: int, p: Principal = Depends(require_researcher), db: Session = Depends(get_db)):
     img = _owned(db, image_id, p)
@@ -141,12 +210,20 @@ def delete_item(image_id: int, p: Principal = Depends(require_researcher), db: S
 
 
 @router.get("/export", response_class=FileResponse)
-def export_all(p: Principal = Depends(require_researcher), db: Session = Depends(get_db)):
+def export_all(ids: str | None = Query(None, pattern=r"^\d+(,\d+)*$", max_length=5000,
+                                       description="comma-separated ids; leave out for the whole history"),
+               p: Principal = Depends(require_researcher), db: Session = Depends(get_db)):
     """ZIP: history.json (every item, with detections) and, per completed item, the 1024 px input, the
-    enhanced PNG if it is still cached, and the item's detections JSON."""
+    enhanced PNG if it is still cached, and the item's detections JSON. Only the caller's items are ever
+    included, whatever ids are asked for (SEC-1)."""
     user = db.get(User, p.user_id)
-    imgs = db.scalars(select(Image).where(Image.user_id == p.user_id, Image.status.in_(IN_HISTORY))
+    where = [Image.user_id == p.user_id, Image.status.in_(IN_HISTORY)]
+    if ids:
+        where.append(Image.id.in_({int(i) for i in ids.split(",")}))
+    imgs = db.scalars(select(Image).where(*where)
                       .options(selectinload(Image.result)).order_by(Image.created_at.desc(), Image.id.desc())).all()
+    if not imgs:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, detail="There is nothing in your history to export.")
     fd, tmp = tempfile.mkstemp(suffix=".zip")
     os.close(fd)
     items = []
@@ -174,5 +251,6 @@ def export_all(p: Principal = Depends(require_researcher), db: Session = Depends
             "note": "enhanced.png is missing for items whose enhanced cache expired; open the item in "
                     "HydroLens to rebuild it.", "items": items}, indent=2))
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d")
-    return FileResponse(tmp, media_type="application/zip", filename=f"hydrolens_history_{stamp}.zip",
+    name = f"hydrolens_history_{stamp}.zip" if not ids else f"hydrolens_selection_{stamp}.zip"
+    return FileResponse(tmp, media_type="application/zip", filename=name,
                         background=BackgroundTask(os.unlink, tmp))

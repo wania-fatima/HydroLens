@@ -228,3 +228,98 @@ def test_busy_images_are_never_cleaned(client):
     worker.cleanup_researcher_data()
     with SessionLocal() as db:
         assert db.get(Image, i).status == ImageStatus.QUEUED
+
+
+# ---------------------------------------------------------------- level-ups: bulk actions, stats, account deletion
+def test_bulk_delete_skips_others_and_busy_items(client):
+    alice, bob = researcher(client, "alice"), researcher(client, "bob")
+    a1, a2 = processed(client, alice, n=2)
+    [b1] = processed(client, bob)
+    busy = upload(client, alice).json()["id"]
+    client.post(f"{API}/images/{busy}/process", headers=alice)
+    r = client.post(f"{API}/history/delete", headers=alice, json={"ids": [a1, b1, busy, a2, a1, 999999]})
+    assert r.status_code == 200
+    body = r.json()
+    assert body["deleted"] == [a1, a2]
+    assert {s["id"]: s["reason"] for s in body["skipped"]} == {
+        b1: "Not found.", busy: "Still in the processing queue.", 999999: "Not found."}
+    assert history(client, bob).json()["total"] == 1  # Bob's item untouched (SEC-1)
+    assert client.post(f"{API}/history/delete", headers=alice, json={"ids": []}).status_code == 422
+    assert client.post(f"{API}/history/delete", headers=guest(client), json={"ids": [b1]}).status_code == 403
+
+
+def test_export_selected_ids_only_own_items(client):
+    alice, bob = researcher(client, "alice"), researcher(client, "bob")
+    a1, a2, a3 = processed(client, alice, n=3)
+    [b1] = processed(client, bob)
+    r = client.get(f"{API}/history/export", headers=alice, params={"ids": f"{a1},{a3},{b1}"})
+    assert r.status_code == 200 and "hydrolens_selection_" in r.headers["content-disposition"]
+    index = json.loads(zipfile.ZipFile(io.BytesIO(r.content)).read("history.json"))
+    assert sorted(e["image"]["id"] for e in index["items"]) == [a1, a3]  # never Bob's
+    assert client.get(f"{API}/history/export", headers=alice, params={"ids": "1;drop"}).status_code == 422
+    assert client.get(f"{API}/history/export", headers=alice, params={"ids": str(b1)}).status_code == 404
+
+
+def test_stats_for_dashboard(client, monkeypatch):
+    monkeypatch.setattr(worker, "get_predictor", lambda: FakePredictor())
+    h = researcher(client)
+    ids = processed(client, h, n=3)
+    age(ids[0], days=3)
+    age(ids[1], days=40)  # outside the 30-day chart, still in the totals
+
+    class Boom(FakePredictor):
+        def predict(self, rgb):
+            raise RuntimeError("boom")
+
+    monkeypatch.setattr(worker, "get_predictor", lambda: Boom())
+    processed(client, h)
+    upload(client, h)  # never processed: not counted
+    s = client.get(f"{API}/history/stats", headers=h).json()
+    assert (s["processed"], s["completed"], s["failed"], s["detections"]) == (4, 3, 1, 6)
+    assert s["species"] == {"holothurian": 0, "echinus": 3, "scallop": 0, "starfish": 3}
+    assert s["avg_confidence"] == 0.8
+    assert len(s["daily"]) == 30 and s["daily"][-1]["date"] == datetime.now(timezone.utc).date().isoformat()
+    assert s["daily"][-1]["count"] == 2 and s["daily"][-4]["count"] == 1 and sum(d["count"] for d in s["daily"]) == 3
+    assert client.get(f"{API}/history/stats", headers=guest(client)).status_code == 403
+    assert client.get(f"{API}/history/stats", headers=researcher(client, "bob")).json()["processed"] == 0
+
+
+def test_delete_account_removes_everything(client):
+    h = researcher(client, "alice")
+    other = researcher(client, "bob")
+    ids = processed(client, h, n=2)
+    client.post(f"{API}/batches", headers=h, json={"name": "Survey"})
+    with SessionLocal() as db:
+        keys = [k for i in ids for k in (db.get(Image, i).processed_path, db.get(Image, i).result.enhanced_path)]
+    [kept] = processed(client, other)
+
+    r = client.request("DELETE", f"{API}/auth/me", headers=h, json={"password": "wrong-pass1"})
+    assert r.status_code == 403 and "not deleted" in r.json()["detail"]
+    assert client.get(f"{API}/auth/me", headers=h).status_code == 200
+
+    r = client.request("DELETE", f"{API}/auth/me", headers=h, json={"password": "ocean1234"})
+    assert r.status_code == 204
+    assert all(not storage.path(k).exists() for k in keys)
+    assert client.get(f"{API}/auth/me", headers=h).status_code == 401  # the old token is dead
+    login = client.post(f"{API}/auth/login", json={"identifier": "alice", "password": "ocean1234"})
+    assert login.status_code == 401
+    with SessionLocal() as db:
+        from app.models import Batch, RefreshToken
+        assert db.query(Image).filter(Image.id.in_(ids)).count() == 0
+        assert db.query(Batch).count() == 0 and db.get(Image, kept) is not None
+        assert db.query(RefreshToken).filter(RefreshToken.user_id == 1).count() == 0
+    # the username is free again
+    assert client.post(f"{API}/auth/register", json={"email": "alice@x.org", "username": "alice",
+                                                    "password": "ocean1234"}).status_code == 201
+
+
+def test_delete_account_rules(client):
+    h = researcher(client)
+    busy = upload(client, h).json()["id"]
+    client.post(f"{API}/images/{busy}/process", headers=h)
+    r = client.request("DELETE", f"{API}/auth/me", headers=h, json={"password": "ocean1234"})
+    assert r.status_code == 409 and "still being processed" in r.json()["detail"]
+    assert client.request("DELETE", f"{API}/auth/me", headers=guest(client), json={"password": "x"}).status_code == 403
+    for _ in range(5):  # wrong guesses lock it like the login does
+        client.request("DELETE", f"{API}/auth/me", headers=h, json={"password": "nope12345"})
+    assert client.request("DELETE", f"{API}/auth/me", headers=h, json={"password": "ocean1234"}).status_code == 429
