@@ -14,11 +14,12 @@ session (newest entries at the bottom of each phase; the **Current status** box 
 | Item | State |
 |---|---|
 | Phase 0: foundation | ✅ Done |
-| Phase 1: baselines | 🟡 FUnIE-GAN trained and scored ✅; YOLOv8 paused (Colab GPU quota); **moving to Kaggle** (`02_kaggle_baselines.ipynb`) |
-| Results tables (Phase 1) | Enhancement ✅ filled in below; detection ⏳ after step 4 |
+| Phase 1: baselines | ✅ FUnIE-GAN, YOLOv8s (80 epochs), detection scores and T4 benchmark all done (2026-12-03) |
+| Phase 3: UniMamba | 🟡 model, fast Mamba-2 scan, losses, training/eval scripts and Kaggle notebook 03 built (branch `ml/unimamba`, 2026-12-03); T4 speed check + training ⏳ |
+| Results tables (Phase 1) | Enhancement ✅, detection ✅ and speed/size ✅ filled in below — **Phase 1 results complete** |
 | Web app | **All 7 modules ✅** (M6 History + retention rules done 2026-12-03), mockup theme ✅; placeholder model (`stub-grayworld-0.1`) |
-| Tests / CI | 64 backend + 40 frontend + 15 ML tests; **GitHub Actions CI passing** ✅ |
-| Speed/size benchmark | `scripts/benchmark.py` ✅ (branch `ml/benchmark-script`); CPU run done, **T4 run (notebook step 5) pending** |
+| Tests / CI | 64 backend + 40 frontend + 32 ML tests; **GitHub Actions CI passing** ✅ |
+| Speed/size benchmark | `scripts/benchmark.py` ✅ (branch `ml/benchmark-script`); CPU run + **T4 run done (2026-12-03)**: pure-PyTorch Mamba scan far too slow, see below |
 | Committee question (history retention) | Answered in `docs/data_retention.md` ✅; Guest 24-hour deletion implemented ✅ |
 
 **Next action (user):** set up Kaggle (steps at the top of `ml/notebooks/02_kaggle_baselines.ipynb`), Save & Run All,
@@ -46,8 +47,8 @@ used only for evaluation, not at runtime. The web app keeps the stub model until
 | Target | SRS | Current best | Gap |
 |---|---|---|---|
 | Enhancement PSNR / SSIM, UIEB test | ≥ 26 dB / ≥ 0.85 (BO-2, PER-1) | 18.21 dB / 0.775 (FUnIE-GAN) | large: see risks |
-| Detection mAP@0.5, URPC2020 test | ≥ 78% (BO-3, PER-2) | ⏳ YOLOv8s training | – |
-| Parameters / speed | < 12M params, > 65 FPS on T4 (BO-4, PER-3) | baseline = 7.02M + ~11.1M ≈ 18.2M | speed not measured yet |
+| Detection mAP@0.5, URPC2020 test | ≥ 78% (BO-3, PER-2) | **78.7%** (YOLOv8s alone); 42.7% FUnIE-GAN → YOLOv8s | baseline already meets it: see detection notes |
+| Parameters / speed | < 12M params, > 65 FPS on T4 (BO-4, PER-3) | two-stage baseline 18.15M, **84.7 FPS** (11.8 ms incl. NMS) on T4 | baseline already meets the FPS target; UniMamba must win on size. Planned Mamba blocks alone: 370 ms (2.7 FPS) → **must change the scan** |
 | Beat the two-stage baseline on all of the above | PER-4, BO-7 | – | Phase 3 |
 
 ### Risks to raise with the supervisor early
@@ -179,18 +180,28 @@ models in a row**: an enhancement network, then a detector. Phase 1 builds exact
 - A useful honest point: the two-stage baseline's enhancement stage is *weak on fidelity*, so the
   comparison UniMamba must win (PER-4) is realistic, while the absolute 26 dB target is not guaranteed.
 
-**Detection: URPC2020 test (800 images, 640 px)** ⏳ (YOLOv8s training)
+**Detection: URPC2020 test (800 images, 640 px)** ✅ (2026-12-03, Kaggle T4, YOLOv8s 80 epochs, 11.13M params)
 
 | Method | P | R | mAP@0.5 | mAP@0.5:0.95 | holothurian | echinus | scallop | starfish |
 |---|---|---|---|---|---|---|---|---|
-| yolo_raw | | | | | | | | |
-| funie_then_yolo | | | | | | | | |
+| yolo_raw | 0.814 | 0.706 | **0.787** | 0.451 | 0.761 | 0.890 | 0.677 | 0.819 |
+| funie_then_yolo | 0.672 | 0.389 | 0.427 | 0.227 | 0.429 | 0.671 | 0.201 | 0.408 |
+
+YOLO speed in the val log: 7.2 ms inference + 1.1 ms NMS per image (batched val, not the step 5 batch-1 benchmark).
+
+What this shows:
+- **Plain YOLOv8s already reaches the SRS detection target** (78.7% ≥ 78%). The target no longer separates UniMamba from the
+  baseline: raise it with the supervisor (e.g. ≥ 80%, or "≥ YOLOv8s at under 12M params and > 65 FPS with enhancement included").
+- **Putting FUnIE-GAN in front of YOLO almost halves mAP** (78.7% → 42.7%; recall 0.706 → 0.389; scallop 0.677 → 0.201).
+  Main cause: domain shift. YOLO was trained on raw images and tested on GAN-enhanced ones (colour and texture changes,
+  GAN artefacts on small objects). This is the cascade problem UniMamba's joint training is meant to fix, and a strong
+  motivation point for the report. For a fairer cascade baseline, YOLO could be fine-tuned on FUnIE-enhanced train images (optional ablation).
 
 ### Next steps
-1. (User) Finish steps 3–4 on Colab; send the step 4 table and YOLO training curves.
-2. (Claude) Record detection results; answer "does enhancement help detection?".
-3. ✅ (Claude) Speed/size benchmark written (see below). (User) run notebook step 5 on a T4.
-4. (Claude) Phase 2: design UniMamba against the SRS (VMamba-style 2D scan, residual enhancement decoder with
+1. ✅ Steps 3–4 done (YOLO finished on Colab, step 4 run on Kaggle 2026-12-03).
+2. ✅ Detection results recorded: enhancement-first *hurts* detection (78.7% → 42.7%). Raise the 78% target with the supervisor.
+3. ✅ Speed/size benchmark written and run on the Kaggle T4 (2026-12-03). Next: make the Mamba scan fast (see benchmark finding).
+4. 🟡 (Claude) Phase 2/3: UniMamba built on branch `ml/unimamba` (2026-12-03, see "UniMamba v1" below); (User) push the branch, run `03_kaggle_unimamba.ipynb`. Original plan: design UniMamba against the SRS (VMamba-style 2D scan, residual enhancement decoder with
    skip connections, FPN detection head, CIoU + focal loss, L1 + SSIM + perceptual loss, partial supervision).
 5. (Claude, in parallel) Phase 4 web modules, starting with M1 (registration, login, JWT, Guest role).
 
@@ -219,6 +230,56 @@ steps, so it is memory-bound. If the T4 run shows the same picture, options in o
 `mamba_ssm` CUDA kernels on the GPU (already wired in `make_mamba`), (2) a chunked matrix-multiply scan
 (Mamba-2 "SSD" form), which is fast in plain PyTorch on CPU and GPU, (3) fewer blocks / smaller d_state.
 Also: the planned Mamba blocks are already 6.5M parameters of the 12M budget (expand = 2 at 384 channels).
+
+**T4 run (Kaggle, 2026-12-03): Tesla T4, FP16, batch 1, 640 × 640, 50 warm-up + 500 timed runs, trained YOLO weights, Mamba: pure PyTorch**
+
+| Model | Params (M) | ms / image | FPS | Share of 65 FPS budget | GPU memory (MB) | Note |
+|---|---|---|---|---|---|---|
+| funie_gan | 7.02 | 7.13 | 140.2 | 46% | 159 | |
+| yolov8s | 11.13 | 6.54 | 152.8 | 43% | 62 | no NMS |
+| two_stage | 18.15 | 11.61 | 86.1 | 75% | 174 | FUnIE-GAN -> YOLOv8s, no NMS |
+| yolov8s + NMS | 11.13 | 6.66 | 150.2 | 43% | 56 | trained weights |
+| two_stage + NMS | 18.15 | 11.80 | 84.7 | 77% | 174 | trained weights |
+| mamba_planned | 6.49 | 370.02 | 2.7 | 2405% | 734 | SS2D blocks only (1/16: 192ch x4, 1/32: 384ch x2) |
+| mamba_if_at_1/8 | 6.77 | 673.32 | 1.5 | 4377% | 1390 | SS2D blocks only (1/8 + 1/16 + 1/32) |
+
+What this shows:
+- **The two-stage baseline already runs at 84.7 FPS** (> 65 FPS target) on the T4. Like detection, the speed target alone
+  does not separate UniMamba from the baseline; the clear win left is **size** (18.15M vs < 12M, one model instead of two)
+  plus detection that does not collapse when enhancement is added (42.7% for the cascade). Bring this to the supervisor with the 78% point.
+- **The pure-PyTorch Mamba scan is unusable for PER-3**: the planned SS2D blocks alone take 370 ms, 24× the whole 15.4 ms
+  budget (~57× slower than YOLOv8s). The scan must change before UniMamba is built. Next: add a chunked (Mamba-2 SSD style)
+  scan and try the `mamba_ssm` CUDA kernels on Kaggle, add both as benchmark rows, and pick the design from those numbers.
+
+### UniMamba v1 + fast Mamba (2026-12-03, branch `ml/unimamba`, not committed yet)
+Chosen from the "stand out" list: **A2** (a fast Mamba in plain PyTorch) and **A1** (enhancement that does not hurt detection).
+
+**A2: Mamba-2 / SSD scan** (`hydrolens_ml/models/backbone/mamba2.py`). Mamba-2 has one scalar decay per head, so the
+scan inside a 64-step chunk is a masked matrix product and only one small state per chunk is carried on: all matmuls,
+no (L, d_inner, d_state) tensor. Same parameter names as `mamba_ssm.Mamba2`. In SS2D (`backbone/ss2d.py`) the per-token
+projections now run once per map, only the scan sees the four orders (`Mamba2.forward_cross`, equal to four separate
+scans, tested). CPU, planned SS2D blocks at 640 px: **5,210 ms → 481 ms** (Mamba-1 → Mamba-2), and 6.49M → 4.67M params.
+T4 numbers: pending (notebook 03, step 2).
+
+**A1: UniMamba v1** (`hydrolens_ml/models/unimamba.py`, **7.86M params**, ~25 GMAC at 640 px):
+- backbone: ResNet-18 stem/layer1/layer2 (ImageNet init) at 1/2, 1/4, 1/8; conv down + 4 SS2D (Mamba-2) at 1/16 (192 ch); conv down + 2 SS2D at 1/32 (384 ch)
+- enhancement: U-Net decoder with skips back to full size, predicts a correction added to the input (zero-init, starts as identity)
+- detection: FPN + PAN neck (96 ch) and an anchor-free decoupled head at strides 8/16/32 (class logits + ltrb distances)
+- **detection reads the raw image's features, never the enhanced image**: the cascade's 78.7% → 42.7% drop cannot happen by design
+- losses (`hydrolens_ml/losses.py`): enhancement L1 + 0.5(1 − SSIM) + 0.05 VGG; detection task-aligned assignment (TOOD), (1 − CIoU) box loss and IoU-aware BCE class loss (YOLOv8-style gains 7.5 / 0.5); optional learned uncertainty weighting (`--uncertainty`, ablation)
+- training (`scripts/train_unimamba.py`): partial supervision, each step one URPC batch (mosaic + scale/colour jitter, 640 px, detection loss) + one EUVP/UIEB batch (256 px, enhancement loss), one backward; AdamW 1e-3, warm-up + cosine, EMA, AMP, mosaic off for the last 10 epochs, resumable, `--max-hours`. best.pt by fitness = (mAP@0.5 / 0.78 + PSNR / 26) / 2
+- evaluation (`hydrolens_ml/det_metrics.py`, `evaluation.py`, `scripts/eval_unimamba.py`): our own mAP code with the Ultralytics protocol (conf 0.001, NMS 0.7, 101-point AP, mean over classes present), so no YOLO code is needed (SI-5); test tables put the baseline rows next to UniMamba
+- benchmark: new rows `mamba2_planned`, `mamba2_if_at_1/8`, `unimamba`, `unimamba + NMS` (`--unimamba` for trained weights, `--skip-mamba1`)
+- Kaggle: `notebooks/03_kaggle_unimamba.ipynb` (setup → speed check → train 80 epochs, 10.5 h per session, resumes → progress → test scores → trained speed → results)
+
+Checks: 32 ML tests (SSD scan = step-by-step loop, Mamba-2 causal, cross-scan = four scans, TAL assigner, CIoU, SSIM,
+mAP on hand-made cases, mosaic boxes stay on their objects, UniMamba shapes/size). Overfitting 2 URPC images for 300 steps
+reached ~100% mAP@0.5 with batch statistics (loop, loss and decoding work). Smoke-trained and evaluated end to end on CPU.
+Bug found by the mosaic test and fixed: labels of a tile hanging off the mosaic canvas were not clipped.
+
+Risks / open: T4 speed of the full model not measured yet (target 15.4 ms; the ResNet stem at 640 px alone is ~8 GMAC);
+detection trains from an ImageNet stem while YOLOv8s started from COCO, so 78% mAP is not certain; the UIEB 26 dB target is
+still far (FUnIE 18.2 dB).
 
 ### Moving training to Kaggle (2026-12-03)
 **Why:** the free Colab GPU quota ran out during YOLOv8 step 3 (see Problems). Kaggle gives ~30 free T4 hours a

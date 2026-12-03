@@ -23,7 +23,8 @@ import zipfile
 from pathlib import Path
 
 DATASETS = ("uieb", "euvp", "urpc2020")
-RUN_NAMES = ("yolov8s_urpc", "funie_gan", "eval_enhancement", "eval_detection", "benchmark")
+RUN_NAMES = ("yolov8s_urpc", "funie_gan", "eval_enhancement", "eval_detection", "benchmark", "unimamba",
+             "eval_unimamba")
 MAX_DEPTH = 6
 
 

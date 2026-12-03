@@ -1,0 +1,177 @@
+"""Training losses for UniMamba.
+
+Enhancement (paired UIEB / EUVP batches):  L1 + (1 - SSIM) + VGG perceptual            (FE-3a.3)
+Detection   (URPC2020 batches):            task-aligned assignment, CIoU box loss and an IoU-aware
+                                           BCE class loss (the class score is trained towards the
+                                           box quality, as in TOOD / YOLOv8; no objectness branch)
+Joint:      fixed weights, or learned uncertainty weighting (Kendall et al., 2018) for the ablation.
+"""
+from __future__ import annotations
+
+import math
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from hydrolens_ml.models.unimamba import flatten_det, make_anchors
+
+
+# ---------------------------------------------------------------- boxes
+def box_iou_pairs(a: torch.Tensor, b: torch.Tensor, eps: float = 1e-7) -> torch.Tensor:
+    """IoU of every box in a (n, 4) with every box in b (m, 4), xyxy -> (n, m)."""
+    lt = torch.max(a[:, None, :2], b[None, :, :2])
+    rb = torch.min(a[:, None, 2:], b[None, :, 2:])
+    inter = (rb - lt).clamp(min=0).prod(-1)
+    area_a = (a[:, 2:] - a[:, :2]).clamp(min=0).prod(-1)
+    area_b = (b[:, 2:] - b[:, :2]).clamp(min=0).prod(-1)
+    return inter / (area_a[:, None] + area_b[None] - inter + eps)
+
+
+def ciou(a: torch.Tensor, b: torch.Tensor, eps: float = 1e-7) -> torch.Tensor:
+    """Complete IoU of matching rows of a and b (n, 4), xyxy (Zheng et al., 2020)."""
+    w1, h1 = a[:, 2] - a[:, 0], a[:, 3] - a[:, 1] + eps
+    w2, h2 = b[:, 2] - b[:, 0], b[:, 3] - b[:, 1] + eps
+    inter = ((torch.min(a[:, 2], b[:, 2]) - torch.max(a[:, 0], b[:, 0])).clamp(min=0)
+             * (torch.min(a[:, 3], b[:, 3]) - torch.max(a[:, 1], b[:, 1])).clamp(min=0))
+    iou = inter / (w1 * h1 + w2 * h2 - inter + eps)
+    cw = torch.max(a[:, 2], b[:, 2]) - torch.min(a[:, 0], b[:, 0])          # enclosing box
+    ch = torch.max(a[:, 3], b[:, 3]) - torch.min(a[:, 1], b[:, 1])
+    c2 = cw ** 2 + ch ** 2 + eps
+    rho2 = ((a[:, 0] + a[:, 2] - b[:, 0] - b[:, 2]) ** 2 + (a[:, 1] + a[:, 3] - b[:, 1] - b[:, 3]) ** 2) / 4
+    v = (4 / math.pi ** 2) * (torch.atan(w2 / h2) - torch.atan(w1 / h1)) ** 2
+    with torch.no_grad():
+        alpha = v / (v - iou + (1 + eps))
+    return iou - (rho2 / c2 + v * alpha)
+
+
+def targets_to_xyxy(targets: torch.Tensor, size: int) -> torch.Tensor:
+    """[batch_idx, cls, cx, cy, w, h] normalised -> [batch_idx, cls, x1, y1, x2, y2] in pixels."""
+    t = targets.clone()
+    cxcy, wh = targets[:, 2:4] * size, targets[:, 4:6] * size
+    t[:, 2:4], t[:, 4:6] = cxcy - wh / 2, cxcy + wh / 2
+    return t
+
+
+# ---------------------------------------------------------------- assignment
+@torch.no_grad()
+def task_aligned_assign(scores, boxes, points, gt_cls, gt_box, topk: int = 10, alpha: float = 0.5,
+                        beta: float = 6.0, eps: float = 1e-9):
+    """Task-aligned assignment for ONE image (Feng et al., 2021, TOOD).
+
+    scores (A, nc) sigmoid class scores, boxes (A, 4) predicted xyxy, points (A, 2) cell centres,
+    gt_cls (G,) long, gt_box (G, 4) xyxy. For each ground-truth box, the `topk` cells inside it with the
+    best alignment score^alpha * IoU^beta become positives; a cell claimed by several boxes keeps the
+    one it overlaps most. Returns fg (A,) bool, target boxes (A, 4), target class scores (A, nc) where a
+    positive's score is its alignment, rescaled so the best cell of each box gets that box's best IoU.
+    """
+    A, nc = scores.shape
+    G = len(gt_box)
+    tbox, tscore = boxes.new_zeros(A, 4), scores.new_zeros(A, nc)
+    fg = torch.zeros(A, dtype=torch.bool, device=scores.device)
+    if G == 0:
+        return fg, tbox, tscore
+
+    inside = ((points[None] > gt_box[:, None, :2]) & (points[None] < gt_box[:, None, 2:])).all(-1)  # (G, A)
+    iou = box_iou_pairs(gt_box, boxes).clamp(min=0) * inside
+    align = scores[:, gt_cls].T.pow(alpha) * iou.pow(beta) * inside                                  # (G, A)
+    top = align.topk(min(topk, A), dim=1).indices
+    pos = torch.zeros_like(inside)
+    pos.scatter_(1, top, True)
+    pos &= inside & (align > 0)
+
+    many = pos.sum(0) > 1                       # cells claimed by more than one box: keep the best IoU
+    if many.any():
+        best = iou.argmax(0)
+        pos[:, many] = False
+        pos[best[many], many.nonzero(as_tuple=True)[0]] = True
+
+    fg = pos.any(0)
+    gt_idx = pos.float().argmax(0)
+    tbox = gt_box[gt_idx]
+    align, iou = align * pos, iou * pos
+    norm = (align * (iou.amax(1, keepdim=True) / (align.amax(1, keepdim=True) + eps))).amax(0)    # (A,)
+    tscore[fg, gt_cls[gt_idx[fg]]] = norm[fg]
+    return fg, tbox, tscore
+
+
+class DetectionLoss(nn.Module):
+    """Sum over the batch of box (1 - CIoU) and IoU-aware BCE class losses, normalised by the total target
+    score (as in YOLOv8). Returns (loss, {"box": .., "cls": ..})."""
+
+    def __init__(self, nc: int, box_gain: float = 7.5, cls_gain: float = 0.5, topk: int = 10):
+        super().__init__()
+        self.nc, self.box_gain, self.cls_gain, self.topk = nc, box_gain, cls_gain, topk
+
+    def forward(self, det, targets: torch.Tensor, size: int):
+        logits, boxes = flatten_det(det)                                      # (B, A, nc), (B, A, 4)
+        points, _ = make_anchors(det)
+        logits = logits.float()
+        tgt = targets_to_xyxy(targets.to(logits.device).float(), size)
+        fgs, tboxes, tscores = [], [], []
+        for i in range(len(logits)):
+            t = tgt[tgt[:, 0] == i]
+            fg, tb, ts = task_aligned_assign(logits[i].detach().sigmoid(), boxes[i].detach(), points,
+                                             t[:, 1].long(), t[:, 2:6], self.topk)
+            fgs.append(fg), tboxes.append(tb), tscores.append(ts)
+        fg, tbox, tscore = torch.stack(fgs), torch.stack(tboxes), torch.stack(tscores)
+        norm = tscore.sum().clamp(min=1.0)
+
+        cls = F.binary_cross_entropy_with_logits(logits, tscore, reduction="sum") / norm
+        if fg.any():
+            weight = tscore.sum(-1)[fg]
+            box = ((1.0 - ciou(boxes[fg], tbox[fg])) * weight).sum() / norm
+        else:
+            box = boxes.sum() * 0.0
+        return self.box_gain * box + self.cls_gain * cls, {"box": box.detach(), "cls": cls.detach()}
+
+
+# ---------------------------------------------------------------- enhancement
+def _gaussian_window(size: int = 11, sigma: float = 1.5, device=None) -> torch.Tensor:
+    g = torch.exp(-(torch.arange(size, device=device, dtype=torch.float32) - size // 2) ** 2 / (2 * sigma ** 2))
+    g = g / g.sum()
+    return (g[:, None] * g[None, :]).expand(3, 1, size, size).contiguous()
+
+
+def ssim_torch(x: torch.Tensor, y: torch.Tensor, data_range: float = 1.0) -> torch.Tensor:
+    """Mean SSIM of two (B, 3, H, W) batches, Gaussian 11x11 window (Wang et al., 2004). Differentiable."""
+    x, y = x.float(), y.float()
+    win = _gaussian_window(device=x.device)
+    c1, c2 = (0.01 * data_range) ** 2, (0.03 * data_range) ** 2
+    mu_x, mu_y = F.conv2d(x, win, groups=3), F.conv2d(y, win, groups=3)
+    sxx = F.conv2d(x * x, win, groups=3) - mu_x ** 2
+    syy = F.conv2d(y * y, win, groups=3) - mu_y ** 2
+    sxy = F.conv2d(x * y, win, groups=3) - mu_x * mu_y
+    s = ((2 * mu_x * mu_y + c1) * (2 * sxy + c2)) / ((mu_x ** 2 + mu_y ** 2 + c1) * (sxx + syy + c2))
+    return s.mean()
+
+
+class EnhancementLoss(nn.Module):
+    """w_l1 * L1 + w_ssim * (1 - SSIM) + w_vgg * VGG19 feature distance, images in [0, 1]."""
+
+    def __init__(self, w_l1: float = 1.0, w_ssim: float = 0.5, w_vgg: float = 0.05, vgg: bool = True):
+        super().__init__()
+        self.w = (w_l1, w_ssim, w_vgg)
+        self.vgg = None
+        if vgg and w_vgg > 0:
+            from hydrolens_ml.models.enhancement.funie_gan import VGG19Content
+            self.vgg = VGG19Content()
+
+    def forward(self, pred: torch.Tensor, target: torch.Tensor):
+        pred, target = pred.float(), target.float()
+        l1 = F.l1_loss(pred, target)
+        ssim = 1.0 - ssim_torch(pred, target)
+        vgg = self.vgg(pred * 2 - 1, target * 2 - 1) if self.vgg is not None else pred.new_zeros(())
+        loss = self.w[0] * l1 + self.w[1] * ssim + self.w[2] * vgg
+        return loss, {"l1": l1.detach(), "ssim": ssim.detach(), "vgg": vgg.detach()}
+
+
+class UncertaintyWeighting(nn.Module):
+    """total = sum_i exp(-s_i) * L_i + s_i with learned s_i = log(sigma_i^2) (Kendall et al., 2018)."""
+
+    def __init__(self, n: int = 2):
+        super().__init__()
+        self.log_vars = nn.Parameter(torch.zeros(n))
+
+    def forward(self, losses):
+        return sum(torch.exp(-s) * l + s for s, l in zip(self.log_vars, losses))

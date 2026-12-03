@@ -1,0 +1,219 @@
+"""UniMamba: one network that enhances an underwater image AND detects marine species in it.
+
+Why one network (A1): the two-stage baseline (FUnIE-GAN, then YOLOv8s on its output) drops URPC2020
+mAP@0.5 from 78.7% to 42.7%, because the detector sees GAN-made colours and textures it never trained
+on (progress.md, 2026-12-03). Here both tasks read the SAME backbone features of the RAW image:
+  * the detection branch never looks at the enhanced image, so enhancement artefacts cannot hurt it;
+  * the enhancement branch reuses features the detector learned, so it costs little extra.
+
+Layout (input 3 x H x W in [0, 1], H and W multiples of 32):
+
+  stride  backbone                                   used by
+  1/2     ResNet-18 stem (ImageNet init), 64 ch      enhancement skip
+  1/4     ResNet-18 layer1, 64 ch                    enhancement skip
+  1/8     ResNet-18 layer2, 128 ch                   enhancement skip, detection P3
+  1/16    conv down + 4 SS2D (Mamba-2) blocks, 192   enhancement skip, detection P4
+  1/32    conv down + 2 SS2D (Mamba-2) blocks, 384   enhancement start, detection P5
+
+  enhancement: U-Net style decoder back to full size, predicts a correction added to the input
+  detection:   FPN + PAN neck (96 ch) -> anchor-free decoupled head (class scores + box distances)
+
+Mamba is used only at 1/16 and 1/32: global context where the map is small. At 1/8 a scan is 4x
+longer and the benchmark showed it nearly doubles the cost (mamba*_if_at_1/8 rows).
+"""
+from __future__ import annotations
+
+import math
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from hydrolens_ml.models.backbone.ss2d import SS2DBlock
+
+STRIDES = (8, 16, 32)
+
+
+class ConvBNAct(nn.Sequential):
+    def __init__(self, c_in: int, c_out: int, k: int = 3, s: int = 1):
+        super().__init__(nn.Conv2d(c_in, c_out, k, s, k // 2, bias=False), nn.BatchNorm2d(c_out), nn.SiLU())
+
+
+class ResBlock(nn.Module):
+    def __init__(self, c: int):
+        super().__init__()
+        self.body = nn.Sequential(ConvBNAct(c, c), ConvBNAct(c, c))
+
+    def forward(self, x):
+        return x + self.body(x)
+
+
+class ConvAct(nn.Sequential):
+    """Conv + SiLU without normalisation: the enhancement decoder outputs absolute colours, and
+    BatchNorm statistics differ between 256 px enhancement crops and 640 px detection images."""
+
+    def __init__(self, c_in: int, c_out: int, k: int = 3):
+        super().__init__(nn.Conv2d(c_in, c_out, k, 1, k // 2), nn.SiLU())
+
+
+class ResNetStem(nn.Module):
+    """The first three stages of torchvision's ResNet-18: features at 1/2, 1/4, 1/8 (64, 64, 128 ch)."""
+
+    def __init__(self, pretrained: bool):
+        super().__init__()
+        from torchvision.models import ResNet18_Weights, resnet18
+
+        r = resnet18(weights=ResNet18_Weights.IMAGENET1K_V1 if pretrained else None)
+        self.s2 = nn.Sequential(r.conv1, r.bn1, r.relu)
+        self.s4 = nn.Sequential(r.maxpool, r.layer1)
+        self.s8 = r.layer2
+        self.register_buffer("mean", torch.tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1), persistent=False)
+        self.register_buffer("std", torch.tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1), persistent=False)
+
+    def forward(self, x):
+        e1 = self.s2((x - self.mean) / self.std)
+        e2 = self.s4(e1)
+        return e1, e2, self.s8(e2)
+
+
+class MambaStage(nn.Sequential):
+    def __init__(self, c_in: int, c_out: int, depth: int, mamba: int):
+        super().__init__(ConvBNAct(c_in, c_out, 3, 2), *[SS2DBlock(c_out, mamba=mamba) for _ in range(depth)])
+
+
+class Up(nn.Module):
+    """Upsample x2, concatenate the skip, fuse."""
+
+    def __init__(self, c_in: int, c_skip: int, c_out: int):
+        super().__init__()
+        self.fuse = nn.Sequential(ConvAct(c_in + c_skip, c_out, 1), ConvAct(c_out, c_out))
+
+    def forward(self, x, skip):
+        x = F.interpolate(x, size=skip.shape[-2:], mode="bilinear", align_corners=False)
+        return self.fuse(torch.cat([x, skip], 1))
+
+
+class EnhancementDecoder(nn.Module):
+    def __init__(self, ch=(64, 64, 128, 192, 384)):
+        super().__init__()
+        e1, e2, p3, p4, p5 = ch
+        self.u4, self.u3 = Up(p5, p4, 128), Up(128, p3, 96)
+        self.u2, self.u1 = Up(96, e2, 64), Up(64, e1, 32)
+        self.u0 = Up(32, 3, 16)
+        self.out = nn.Conv2d(16, 3, 3, 1, 1)
+        nn.init.zeros_(self.out.weight)  # starts as the identity: enhanced = input
+        nn.init.zeros_(self.out.bias)
+
+    def forward(self, img, e1, e2, p3, p4, p5):
+        d = self.u0(self.u1(self.u2(self.u3(self.u4(p5, p4), p3), e2), e1), img)
+        return (img + self.out(d)).clamp(0, 1)
+
+
+class PAN(nn.Module):
+    """FPN (top-down) + PAN (bottom-up) over P3, P4, P5, all at c channels."""
+
+    def __init__(self, ch=(128, 192, 384), c: int = 96):
+        super().__init__()
+        self.lat = nn.ModuleList(ConvBNAct(ci, c, 1) for ci in ch)
+        self.td4, self.td3 = ResBlock(c), ResBlock(c)
+        self.down3, self.down4 = ConvBNAct(c, c, 3, 2), ConvBNAct(c, c, 3, 2)
+        self.bu4, self.bu5 = ResBlock(c), ResBlock(c)
+
+    def forward(self, p3, p4, p5):
+        l3, l4, l5 = (m(p) for m, p in zip(self.lat, (p3, p4, p5)))
+        t4 = self.td4(l4 + F.interpolate(l5, size=l4.shape[-2:], mode="nearest"))
+        t3 = self.td3(l3 + F.interpolate(t4, size=l3.shape[-2:], mode="nearest"))
+        b4 = self.bu4(t4 + self.down3(t3))
+        b5 = self.bu5(l5 + self.down4(b4))
+        return t3, b4, b5
+
+
+class DetectHead(nn.Module):
+    """Anchor-free decoupled head shared by the three levels.
+
+    Per location: class logits (nc) and 4 distances (left, top, right, bottom) from the cell centre to
+    the box sides, in units of the level's stride. The class score doubles as box quality (trained
+    towards the IoU-aware target of the task-aligned assigner), so no separate objectness branch.
+    """
+
+    def __init__(self, nc: int, c: int = 96):
+        super().__init__()
+        self.nc = nc
+        self.cls = nn.Sequential(ConvBNAct(c, c), ConvBNAct(c, c), nn.Conv2d(c, nc, 1))
+        self.reg = nn.Sequential(ConvBNAct(c, c), ConvBNAct(c, c), nn.Conv2d(c, 4, 1))
+        self.scales = nn.Parameter(torch.ones(len(STRIDES)))
+        nn.init.constant_(self.cls[-1].bias, -math.log((1 - 0.01) / 0.01))  # start at p = 0.01
+        nn.init.constant_(self.reg[-1].bias, math.log(math.e ** 2 - 1))     # softplus -> 2 strides
+
+    def forward(self, feats):
+        return [(self.cls(f), F.softplus(self.reg(f)) * s) for f, s in zip(feats, self.scales)]
+
+
+class UniMamba(nn.Module):
+    """forward(x) -> {"enhanced": B x 3 x H x W in [0, 1], "det": [(cls_logits, ltrb) per stride 8/16/32]}.
+
+    tasks selects what to compute: ("enhance", "detect") at deployment; one of them for single-task
+    training batches (an enhancement batch has no boxes, a URPC batch has no clean reference).
+    """
+
+    def __init__(self, nc: int = 4, pretrained: bool = True, mamba: int = 2, depths=(4, 2), neck: int = 96):
+        super().__init__()
+        self.nc = nc
+        self.stem = ResNetStem(pretrained)
+        self.stage4 = MambaStage(128, 192, depths[0], mamba)
+        self.stage5 = MambaStage(192, 384, depths[1], mamba)
+        self.decoder = EnhancementDecoder()
+        self.neck = PAN(c=neck)
+        self.head = DetectHead(nc, neck)
+
+    def forward(self, x: torch.Tensor, tasks=("enhance", "detect")) -> dict:
+        e1, e2, p3 = self.stem(x)
+        p4 = self.stage4(p3)
+        p5 = self.stage5(p4)
+        out = {}
+        if "enhance" in tasks:
+            out["enhanced"] = self.decoder(x, e1, e2, p3, p4, p5)
+        if "detect" in tasks:
+            out["det"] = self.head(self.neck(p3, p4, p5))
+        return out
+
+
+# ---------------------------------------------------------------- boxes
+def make_anchors(det, strides=STRIDES):
+    """Cell centres in pixels (A, 2) and the stride of each (A,), in the order flatten_det uses."""
+    pts, st = [], []
+    for (cls, _), s in zip(det, strides):
+        h, w = cls.shape[-2:]
+        ys, xs = torch.meshgrid(torch.arange(h, device=cls.device), torch.arange(w, device=cls.device),
+                                indexing="ij")
+        pts.append((torch.stack([xs, ys], -1).reshape(-1, 2).float() + 0.5) * s)
+        st.append(torch.full((h * w,), float(s), device=cls.device))
+    return torch.cat(pts), torch.cat(st)
+
+
+def flatten_det(det, strides=STRIDES):
+    """-> class logits (B, A, nc) and boxes (B, A, 4) as x1 y1 x2 y2 in pixels."""
+    pts, st = make_anchors(det, strides)
+    logits = torch.cat([c.flatten(2) for c, _ in det], 2).transpose(1, 2)
+    ltrb = torch.cat([r.flatten(2) for _, r in det], 2).transpose(1, 2).float() * st[None, :, None]
+    boxes = torch.cat([pts - ltrb[..., :2], pts + ltrb[..., 2:]], -1)
+    return logits, boxes
+
+
+@torch.no_grad()
+def postprocess(det, conf: float = 0.25, iou: float = 0.6, max_det: int = 300):
+    """Per image: (n, 6) tensor [x1, y1, x2, y2, score, class], after class-wise NMS."""
+    from torchvision.ops import batched_nms
+
+    logits, boxes = flatten_det(det)
+    scores = logits.float().sigmoid()
+    out = []
+    for s, b in zip(scores, boxes):
+        idx, cls = (s > conf).nonzero(as_tuple=True)
+        sc, bx = s[idx, cls], b[idx]
+        if len(sc) > 30000:
+            top = sc.topk(30000).indices
+            sc, bx, cls = sc[top], bx[top], cls[top]
+        keep = batched_nms(bx, sc, cls, iou)[:max_det]
+        out.append(torch.cat([bx[keep], sc[keep, None], cls[keep, None].float()], 1))
+    return out

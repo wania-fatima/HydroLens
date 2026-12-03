@@ -1,0 +1,228 @@
+"""Train UniMamba (enhancement + detection in one network). Run from ml/:
+
+    python -m scripts.train_unimamba --out /kaggle/working/runs/unimamba --max-hours 11.5
+    python -m scripts.train_unimamba --out /tmp/smoke --epochs 1 --limit 16 --batch 2 --no-pretrained   # CPU check
+
+Partial supervision: no dataset has both clean references and boxes, so every step takes
+  * one URPC2020 batch (mosaic, 640 px)      -> detection loss only
+  * one paired batch, EUVP + UIEB-train (256) -> enhancement loss only
+and one backward pass on  w_det * L_det + w_enh * L_enh  (or learned uncertainty weights, --uncertainty).
+Both tasks update the shared backbone; neither needs labels for the other.
+
+Validation after each epoch on URPC valid (mAP@0.5) and UIEB val (PSNR / SSIM), with the EMA weights.
+best.pt = the epoch with the highest  fitness = (mAP@0.5 / 0.78 + PSNR / 26) / 2,  each task scored
+against its SRS target, so neither task can win by ruining the other.
+
+Resumable: if <out>/last.pt exists, training continues from it. --max-hours stops cleanly after the epoch
+that crosses the limit (Kaggle sessions end at 12 h). Outputs: last.pt, best.pt, log.csv, samples/.
+"""
+from __future__ import annotations
+
+import argparse
+import copy
+import csv
+import math
+import time
+from pathlib import Path
+
+import torch
+from torch.utils.data import ConcatDataset, DataLoader, Subset
+from torchvision.utils import save_image
+
+from hydrolens_ml import paths
+from hydrolens_ml.data.detection import MosaicDetectionDataset, detection_collate
+from hydrolens_ml.data.enhancement import PairedEnhancementDataset
+from hydrolens_ml.evaluation import evaluate_detection, evaluate_enhancement
+from hydrolens_ml.losses import DetectionLoss, EnhancementLoss, UncertaintyWeighting
+from hydrolens_ml.models.unimamba import UniMamba
+
+TARGET_MAP50, TARGET_PSNR = 0.78, 26.0   # SRS BO-3 / PER-2 and BO-2 / PER-1
+LOG_COLS = ["epoch", "lr", "loss", "det_box", "det_cls", "enh_l1", "enh_ssim", "enh_vgg", "w_det", "w_enh",
+            "map50", "map50_95", "precision", "recall", "psnr", "ssim", "fitness", "minutes"]
+
+
+def parse_args(argv=None):
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--out", type=Path, default=paths.RUNS_DIR / "unimamba")
+    p.add_argument("--epochs", type=int, default=80)
+    p.add_argument("--batch", type=int, default=8, help="URPC images per step")
+    p.add_argument("--enh-batch", type=int, default=8, help="enhancement pairs per step")
+    p.add_argument("--imgsz", type=int, default=640)
+    p.add_argument("--enh-size", type=int, default=256)
+    p.add_argument("--lr", type=float, default=1e-3)
+    p.add_argument("--wd", type=float, default=0.05)
+    p.add_argument("--warmup-iters", type=int, default=1000)
+    p.add_argument("--close-mosaic", type=int, default=10, help="last N epochs without mosaic")
+    p.add_argument("--w-det", type=float, default=1.0)
+    p.add_argument("--w-enh", type=float, default=1.0)
+    p.add_argument("--uncertainty", action="store_true", help="learn the task weights (ablation)")
+    p.add_argument("--mamba", type=int, default=2, choices=(1, 2))
+    p.add_argument("--no-pretrained", action="store_true", help="random init for the ResNet-18 stem")
+    p.add_argument("--no-vgg", action="store_true", help="drop the VGG perceptual loss (faster, ablation)")
+    p.add_argument("--workers", type=int, default=2)
+    p.add_argument("--limit", type=int, default=0, help="use only N images of each set (smoke test)")
+    p.add_argument("--max-hours", type=float, default=None)
+    p.add_argument("--no-amp", action="store_true")
+    return p.parse_args(argv)
+
+
+class ModelEMA:
+    """Exponential moving average of the weights, decay ramping up to 0.9999 (as in YOLOv5/v8)."""
+
+    def __init__(self, model, decay: float = 0.9999, tau: int = 2000, updates: int = 0):
+        self.ema = copy.deepcopy(model).eval()
+        self.updates, self.decay, self.tau = updates, decay, tau
+        for p in self.ema.parameters():
+            p.requires_grad_(False)
+
+    @torch.no_grad()
+    def update(self, model):
+        self.updates += 1
+        d = self.decay * (1 - math.exp(-self.updates / self.tau))
+        msd = model.state_dict()
+        for k, v in self.ema.state_dict().items():
+            if v.dtype.is_floating_point:
+                v.mul_(d).add_(msd[k].detach(), alpha=1 - d)
+
+
+def param_groups(model, wd: float):
+    """No weight decay on norms, biases and the 1-D Mamba parameters (A_log, D, dt_bias, scales)."""
+    decay, no_decay = [], []
+    for n, p in model.named_parameters():
+        (no_decay if p.ndim <= 1 or n.endswith(".bias") else decay).append(p)
+    return [{"params": decay, "weight_decay": wd}, {"params": no_decay, "weight_decay": 0.0}]
+
+
+def forever(loader):
+    while True:
+        yield from loader
+
+
+def main(argv=None):
+    a = parse_args(argv)
+    a.out.mkdir(parents=True, exist_ok=True)
+    (a.out / "samples").mkdir(exist_ok=True)
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    amp = device == "cuda" and not a.no_amp
+    torch.backends.cudnn.benchmark = True
+    torch.manual_seed(0)
+
+    det_ds = MosaicDetectionDataset("train", a.imgsz)
+    enh_ds = ConcatDataset([PairedEnhancementDataset.euvp(size=a.enh_size, train=True),
+                            PairedEnhancementDataset.uieb("train", size=a.enh_size, train=True)])
+    enh_val = PairedEnhancementDataset.uieb("val", size=a.enh_size, train=False)
+    if a.limit:
+        det_ds = Subset(det_ds, range(a.limit))
+        enh_ds = Subset(enh_ds, range(0, len(enh_ds), max(1, len(enh_ds) // a.limit)))
+        enh_val = Subset(enh_val, range(min(4, len(enh_val))))
+    mosaic_ds = det_ds.dataset if isinstance(det_ds, Subset) else det_ds
+    det_dl = DataLoader(det_ds, a.batch, shuffle=True, num_workers=a.workers, drop_last=True,
+                        collate_fn=detection_collate, pin_memory=device == "cuda", persistent_workers=False)
+    enh_iter = forever(DataLoader(enh_ds, a.enh_batch, shuffle=True, num_workers=max(1, a.workers // 2),
+                                  drop_last=True, pin_memory=device == "cuda"))
+    enh_val_dl = DataLoader(enh_val, 8, num_workers=a.workers)
+
+    config = {"nc": len(paths.SPECIES), "mamba": a.mamba}
+    model = UniMamba(**config, pretrained=not a.no_pretrained).to(device)
+    det_loss, enh_loss = DetectionLoss(model.nc), EnhancementLoss(vgg=not a.no_vgg).to(device)
+    uw = UncertaintyWeighting(2).to(device) if a.uncertainty else None
+    groups = param_groups(model, a.wd) + ([{"params": uw.parameters(), "weight_decay": 0.0}] if uw else [])
+    opt = torch.optim.AdamW(groups, lr=a.lr, betas=(0.9, 0.999))
+    total_iters = a.epochs * len(det_dl)
+
+    def lr_at(it: int) -> float:  # linear warm-up, then cosine down to 1% of lr
+        if it < a.warmup_iters:
+            return a.lr * (it + 1) / a.warmup_iters
+        t = (it - a.warmup_iters) / max(1, total_iters - a.warmup_iters)
+        return a.lr * (0.01 + 0.99 * 0.5 * (1 + math.cos(math.pi * min(t, 1.0))))
+
+    scaler = torch.amp.GradScaler("cuda", enabled=amp)
+    ema = ModelEMA(model)
+    start, best = 0, -1.0
+    last = a.out / "last.pt"
+    if last.exists():
+        ck = torch.load(last, map_location=device, weights_only=False)
+        model.load_state_dict(ck["state_dict"]); ema.ema.load_state_dict(ck["ema"])
+        opt.load_state_dict(ck["opt"]); scaler.load_state_dict(ck["scaler"])
+        if uw and ck.get("uw"):
+            uw.load_state_dict(ck["uw"])
+        ema.updates, start, best = ck["ema_updates"], ck["epoch"] + 1, ck["best_fitness"]
+        print(f"Resumed from epoch {ck['epoch']} (best fitness {best:.4f})")
+    if start >= a.epochs:
+        print(f"Already trained for {a.epochs} epochs. Nothing to do.")
+        return
+
+    n_params = sum(p.numel() for p in model.parameters()) / 1e6
+    print(f"device={device} amp={amp} params={n_params:.2f}M det_train={len(det_ds)} enh_train={len(enh_ds)} "
+          f"iters/epoch={len(det_dl)} epochs={start}->{a.epochs}", flush=True)
+    fixed_x = torch.stack([enh_val[i][0] for i in range(min(4, len(enh_val)))])
+    fixed_y = torch.stack([enh_val[i][1] for i in range(min(4, len(enh_val)))])
+    t_start = time.time()
+    log_new = not (a.out / "log.csv").exists()
+    with open(a.out / "log.csv", "a", newline="") as fh:
+        log = csv.writer(fh)
+        if log_new:
+            log.writerow(LOG_COLS)
+        for epoch in range(start, a.epochs):
+            mosaic_ds.mosaic = epoch < a.epochs - a.close_mosaic
+            model.train()
+            t0, sums, n = time.time(), torch.zeros(6), 0
+            for i, (imgs, targets) in enumerate(det_dl):
+                it = epoch * len(det_dl) + i
+                for g in opt.param_groups:
+                    g["lr"] = lr_at(it)
+                x, y = next(enh_iter)
+                with torch.autocast(device, enabled=amp):
+                    l_det, d = det_loss(model(imgs.to(device, non_blocking=True), tasks=("detect",))["det"],
+                                        targets, a.imgsz)
+                    l_enh, e = enh_loss(model(x.to(device, non_blocking=True), tasks=("enhance",))["enhanced"],
+                                        y.to(device, non_blocking=True))
+                    loss = uw([l_det, l_enh]) if uw else a.w_det * l_det + a.w_enh * l_enh
+                opt.zero_grad(set_to_none=True)
+                scaler.scale(loss).backward()
+                scaler.unscale_(opt)
+                torch.nn.utils.clip_grad_norm_(model.parameters(), 10.0)
+                scaler.step(opt)
+                scaler.update()
+                ema.update(model)
+                sums += torch.stack([d["box"], d["cls"], e["l1"], e["ssim"], e["vgg"], loss.detach()]).float().cpu()
+                n += 1
+                if i % 100 == 0:
+                    print(f"  epoch {epoch} iter {i}/{len(det_dl)} loss {loss.item():.3f} box {d['box'].item():.3f} "
+                          f"cls {d['cls'].item():.3f} l1 {e['l1'].item():.3f}", flush=True)
+
+            v = evaluate_detection(ema.ema, "valid", a.imgsz, device=device, workers=a.workers,
+                                   limit=a.limit, amp=amp)
+            v.update(evaluate_enhancement(ema.ema, enh_val_dl, device, amp))
+            fitness = (v["map50"] / TARGET_MAP50 + v["psnr"] / TARGET_PSNR) / 2
+            with torch.no_grad():
+                out = ema.ema(fixed_x.to(device), tasks=("enhance",))["enhanced"].float().cpu()
+            save_image(torch.cat([fixed_x, out, fixed_y]), a.out / "samples" / f"epoch_{epoch:03d}.png",
+                       nrow=len(fixed_x))
+            m = (sums / max(n, 1)).tolist()
+            w = torch.exp(-uw.log_vars.detach()).tolist() if uw else [a.w_det, a.w_enh]
+            mins = (time.time() - t0) / 60
+            log.writerow([epoch, f"{lr_at(it):.2e}", *(round(x, 4) for x in [m[5], *m[:5], *w]),
+                          *(round(v[k], 4) for k in ("map50", "map50_95", "precision", "recall", "psnr", "ssim")),
+                          round(fitness, 4), round(mins, 2)])
+            fh.flush()
+
+            ckpt = {"config": config, "epoch": epoch, "metrics": v, "fitness": fitness}
+            if fitness > best:
+                best = fitness
+                torch.save({**ckpt, "state_dict": ema.ema.state_dict()}, a.out / "best.pt")
+            torch.save({**ckpt, "state_dict": model.state_dict(), "ema": ema.ema.state_dict(),
+                        "ema_updates": ema.updates, "opt": opt.state_dict(), "scaler": scaler.state_dict(),
+                        "uw": uw.state_dict() if uw else None, "best_fitness": best}, a.out / "last.pt.tmp")
+            (a.out / "last.pt.tmp").replace(last)  # atomic: a disconnect mid-save cannot corrupt last.pt
+            print(f"epoch {epoch}: loss {m[5]:.3f} | val mAP50 {v['map50']:.3f} mAP50-95 {v['map50_95']:.3f} "
+                  f"| PSNR {v['psnr']:.2f} SSIM {v['ssim']:.3f} | fitness {fitness:.3f} (best {best:.3f}) "
+                  f"| {mins:.1f} min", flush=True)
+            if a.max_hours and time.time() - t_start > a.max_hours * 3600 and epoch + 1 < a.epochs:
+                print(f"Stopping after {a.max_hours} h. Run the same command again to resume from last.pt.")
+                return
+    print("Done. Best model:", a.out / "best.pt")
+
+
+if __name__ == "__main__":
+    main()
