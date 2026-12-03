@@ -9,7 +9,7 @@ from PIL import Image, ImageDraw
 
 from hydrolens_ml import det_metrics, paths
 from hydrolens_ml.losses import (DetectionLoss, EnhancementLoss, UncertaintyWeighting, box_iou_pairs, ciou,
-                                 ssim_torch, task_aligned_assign, targets_to_xyxy)
+                                 focal_loss, quality_focal_loss, ssim_torch, task_aligned_assign, targets_to_xyxy)
 from hydrolens_ml.models.unimamba import UniMamba, flatten_det, make_anchors, postprocess
 
 
@@ -24,8 +24,9 @@ def test_unimamba_outputs_and_size(model):
     with torch.no_grad():
         out = model(x)
     assert out["enhanced"].shape == x.shape
-    assert [tuple(c.shape) for c, _ in out["det"]] == [(2, 4, 16, 12), (2, 4, 8, 6), (2, 4, 4, 3)]
-    assert all(r.shape[1] == 4 and (r >= 0).all() for _, r in out["det"])   # box distances are positive
+    assert [tuple(c.shape) for c, _, _ in out["det"]] == [(2, 4, 16, 12), (2, 4, 8, 6), (2, 4, 4, 3)]
+    assert all(r.shape[1] == 4 and (r >= 0).all() for _, r, _ in out["det"])   # box distances are positive
+    assert [tuple(o.shape) for _, _, o in out["det"]] == [(2, 1, 16, 12), (2, 1, 8, 6), (2, 1, 4, 3)]  # objectness
     assert sum(p.numel() for p in model.parameters()) / 1e6 < 12            # PER-3 size target
     # the enhancement decoder starts as the identity, so early training cannot wreck the image
     assert torch.allclose(out["enhanced"], x)
@@ -42,8 +43,8 @@ def test_anchors_and_postprocess_format(model):
         det = model(torch.rand(1, 3, 64, 64), tasks=("detect",))["det"]
     pts, st = make_anchors(det)
     assert len(pts) == 8 * 8 + 4 * 4 + 2 * 2 and pts[0].tolist() == [4.0, 4.0] and st[-1] == 32
-    logits, boxes = flatten_det(det)
-    assert logits.shape == (1, 84, 4) and (boxes[..., 2:] > boxes[..., :2]).all()
+    logits, boxes, obj = flatten_det(det)
+    assert logits.shape == (1, 84, 4) and obj.shape == (1, 84) and (boxes[..., 2:] > boxes[..., :2]).all()
     preds = postprocess(det, conf=0.0)
     assert preds[0].shape[1] == 6 and len(preds[0]) <= 300
 
@@ -80,7 +81,7 @@ def test_detection_loss_backward_with_and_without_boxes(model):
     targets = torch.tensor([[0, 1, 0.5, 0.5, 0.4, 0.3], [1, 3, 0.3, 0.6, 0.2, 0.2]])
     loss, parts = DetectionLoss(4)(det, targets, 64)
     loss.backward()
-    assert torch.isfinite(loss) and parts["box"] > 0
+    assert torch.isfinite(loss) and parts["box"] > 0 and parts["obj"] > 0
     assert all(torch.isfinite(p.grad).all() for p in m.head.parameters() if p.grad is not None)
     det = m(torch.rand(1, 3, 64, 64), tasks=("detect",))["det"]
     loss, parts = DetectionLoss(4)(det, torch.zeros(0, 6), 64)   # background-only image
@@ -149,3 +150,21 @@ def test_map_averages_only_classes_in_the_ground_truth():
     r = det_metrics.summarize([(tp, pred[:, 4].numpy(), pred[:, 5].numpy())], [gt[:, 0].numpy()], 4,
                               ("a", "b", "c", "d"))
     assert r["map50"] > 0.99   # classes b, c, d have no boxes: they do not pull the mean down (as in Ultralytics)
+
+
+def test_focal_losses():
+    logits = torch.tensor([4.0, -4.0, 0.0])
+    t = torch.tensor([1.0, 0.0, 1.0])
+    # confident and right costs far less than unsure: the focal term down-weights easy cells
+    assert focal_loss(logits[:2], t[:2]) < 0.01 * focal_loss(logits[2:], t[2:])
+    q = torch.tensor([0.7])
+    assert quality_focal_loss(torch.logit(q), q) < 1e-6        # predicting the quality exactly costs nothing
+    assert quality_focal_loss(torch.tensor([0.0]), q) > 0
+
+
+def test_no_skips_ablation_model():
+    full, plain = UniMamba(pretrained=False), UniMamba(pretrained=False, skips=False)
+    n = lambda m: sum(p.numel() for p in m.decoder.parameters())  # noqa: E731
+    assert n(plain) < n(full)
+    with torch.no_grad():
+        assert plain.eval()(torch.rand(1, 3, 64, 64), tasks=("enhance",))["enhanced"].shape == (1, 3, 64, 64)

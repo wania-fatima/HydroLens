@@ -302,6 +302,26 @@ around 11-12 ms compiled (to be confirmed by notebook 03 step 2). torch.compile 
 is with untrained weights (re-measure in step 6 with best.pt); the baselines were not compiled (a fair "both compiled"
 row can be added later); Kaggle T4 timings varied ~10% between sessions (FUnIE 7.1 vs 8.2 ms). Next: train (step 3).
 
+### SRS alignment pass before training (2026-12-04)
+Checked the model against the SRS text. Two mismatches and one missing ablation were found and fixed:
+- **FE-3b.2 objectness:** the head now has an objectness output next to the box distances (YOLOX-style, from the box
+  branch); confidence = sigmoid(class) x sigmoid(objectness).
+- **FE-3b.3 CIoU + Focal loss:** species = focal loss (RetinaNet), objectness = quality focal loss (GFL) towards the
+  IoU-aware box quality, box = 1 - CIoU; each divided by the number of positives (YOLOX). Gains 5 / 1 / 1.
+  Overfitting 2 URPC images: 99.5% mAP@0.5 after 50 steps (the old head needed ~200).
+- **BO-10 / FE-8.2 ablations**, all in `train_unimamba.py`: (a) separate backbones `--tasks detect` / `--tasks enhance`
+  (same iterations), (b) loss weighting `--w-det/--w-enh` or `--uncertainty`, (c) **`--no-skips`** (new: decoder
+  without encoder skips; the residual to the input stays). Single-task models are scored only on their task
+  (`eval_unimamba.py --name`). The no-Mamba ablation is not in the SRS: optional, ask the supervisor.
+- **Training defaults:** 120 epochs (most of the network starts untrained, unlike COCO-pretrained YOLOv8s);
+  `scripts/memcheck_unimamba.py` measures peak GPU memory and time per step for batch 8/12/16/24 to choose the batch.
+- **Benchmark `--compile`** now also compiles FUnIE-GAN, YOLOv8s and the two-stage pipeline (fair PER-4 comparison).
+- Notebook 03 rebuilt: speed check, memcheck (2b), training with `BATCH`, progress, test scores, trained speed,
+  an ablation cell (`ABLATION = 'shared' | 'det_only' | 'enh_only' | 'uncertainty' | 'no_skips'`, 40 epochs each,
+  `shared` is the 40-epoch reference), all results. Switches at the top of each cell skip it in a background run.
+- Still open from the SRS: BO-11 / FE-8.3 failure-case analysis (after training); the hybrid backbone (ResNet-18 stem
+  + VMamba stages) must be described as such in the SDS. Tests: 33 ML tests.
+
 **A1: UniMamba v1** (`hydrolens_ml/models/unimamba.py`, **7.86M params**, ~25 GMAC at 640 px):
 - backbone: ResNet-18 stem/layer1/layer2 (ImageNet init) at 1/2, 1/4, 1/8; conv down + 4 SS2D (Mamba-2) at 1/16 (192 ch); conv down + 2 SS2D at 1/32 (384 ch)
 - enhancement: U-Net decoder with skips back to full size, predicts a correction added to the input (zero-init, starts as identity)

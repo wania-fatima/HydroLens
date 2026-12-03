@@ -16,7 +16,7 @@ Layout (input 3 x H x W in [0, 1], H and W multiples of 32):
   1/32    conv down + 2 SS2D (Mamba-2) blocks, 384   enhancement start, detection P5
 
   enhancement: U-Net style decoder back to full size, predicts a correction added to the input
-  detection:   FPN + PAN neck (96 ch) -> anchor-free decoupled head (class scores + box distances)
+  detection:   FPN + PAN neck (96 ch) -> anchor-free decoupled head (class, objectness, box distances)
 
 Mamba is used only at 1/16 and 1/32: global context where the map is small. At 1/8 a scan is 4x
 longer and the benchmark showed it nearly doubles the cost (mamba*_if_at_1/8 rows).
@@ -86,24 +86,28 @@ class MambaStage(nn.Sequential):
 
 
 class Up(nn.Module):
-    """Upsample x2, concatenate the skip, fuse."""
+    """Upsample x2, concatenate the skip (unless skips are switched off), fuse."""
 
-    def __init__(self, c_in: int, c_skip: int, c_out: int):
+    def __init__(self, c_in: int, c_skip: int, c_out: int, skip: bool = True):
         super().__init__()
-        self.fuse = nn.Sequential(ConvAct(c_in + c_skip, c_out, 1), ConvAct(c_out, c_out))
+        self.skip = skip
+        self.fuse = nn.Sequential(ConvAct(c_in + (c_skip if skip else 0), c_out, 1), ConvAct(c_out, c_out))
 
     def forward(self, x, skip):
         x = F.interpolate(x, size=skip.shape[-2:], mode="bilinear", align_corners=False)
-        return self.fuse(torch.cat([x, skip], 1))
+        return self.fuse(torch.cat([x, skip], 1) if self.skip else x)
 
 
 class EnhancementDecoder(nn.Module):
-    def __init__(self, ch=(64, 64, 128, 192, 384)):
+    """skips=False is the BO-10(c) ablation: the decoder upsamples from 1/32 alone, without the encoder
+    features of the finer levels (the residual connection to the input image, FE-3a.2, stays)."""
+
+    def __init__(self, ch=(64, 64, 128, 192, 384), skips: bool = True):
         super().__init__()
         e1, e2, p3, p4, p5 = ch
-        self.u4, self.u3 = Up(p5, p4, 128), Up(128, p3, 96)
-        self.u2, self.u1 = Up(96, e2, 64), Up(64, e1, 32)
-        self.u0 = Up(32, 3, 16)
+        self.u4, self.u3 = Up(p5, p4, 128, skips), Up(128, p3, 96, skips)
+        self.u2, self.u1 = Up(96, e2, 64, skips), Up(64, e1, 32, skips)
+        self.u0 = Up(32, 3, 16, skips)
         self.out = nn.Conv2d(16, 3, 3, 1, 1)
         nn.init.zeros_(self.out.weight)  # starts as the identity: enhanced = input
         nn.init.zeros_(self.out.bias)
@@ -133,40 +137,51 @@ class PAN(nn.Module):
 
 
 class DetectHead(nn.Module):
-    """Anchor-free decoupled head shared by the three levels.
+    """Anchor-free decoupled head shared by the three levels (FE-3b.2: boxes, objectness, species).
 
-    Per location: class logits (nc) and 4 distances (left, top, right, bottom) from the cell centre to
-    the box sides, in units of the level's stride. The class score doubles as box quality (trained
-    towards the IoU-aware target of the task-aligned assigner), so no separate objectness branch.
+    Per location (as in YOLOX, Ge et al., 2021):
+      * class branch: species logits (nc)                       -> trained with focal loss
+      * box branch:   4 distances (left, top, right, bottom) from the cell centre to the box sides, in
+                      strides, and 1 objectness logit ("is there a well-placed box here")
+                                                                -> CIoU loss / quality focal loss
+    A detection's confidence is sigmoid(class) * sigmoid(objectness).
     """
 
     def __init__(self, nc: int, c: int = 96):
         super().__init__()
         self.nc = nc
         self.cls = nn.Sequential(ConvBNAct(c, c), ConvBNAct(c, c), nn.Conv2d(c, nc, 1))
-        self.reg = nn.Sequential(ConvBNAct(c, c), ConvBNAct(c, c), nn.Conv2d(c, 4, 1))
+        self.reg_stem = nn.Sequential(ConvBNAct(c, c), ConvBNAct(c, c))
+        self.box, self.obj = nn.Conv2d(c, 4, 1), nn.Conv2d(c, 1, 1)
         self.scales = nn.Parameter(torch.ones(len(STRIDES)))
-        nn.init.constant_(self.cls[-1].bias, -math.log((1 - 0.01) / 0.01))  # start at p = 0.01
-        nn.init.constant_(self.reg[-1].bias, math.log(math.e ** 2 - 1))     # softplus -> 2 strides
+        prior = -math.log((1 - 0.01) / 0.01)                                  # start at p = 0.01
+        nn.init.constant_(self.cls[-1].bias, prior)
+        nn.init.constant_(self.obj.bias, prior)
+        nn.init.constant_(self.box.bias, math.log(math.e ** 2 - 1))           # softplus -> 2 strides
 
     def forward(self, feats):
-        return [(self.cls(f), F.softplus(self.reg(f)) * s) for f, s in zip(feats, self.scales)]
+        out = []
+        for f, s in zip(feats, self.scales):
+            r = self.reg_stem(f)
+            out.append((self.cls(f), F.softplus(self.box(r)) * s, self.obj(r)))
+        return out
 
 
 class UniMamba(nn.Module):
-    """forward(x) -> {"enhanced": B x 3 x H x W in [0, 1], "det": [(cls_logits, ltrb) per stride 8/16/32]}.
+    """forward(x) -> {"enhanced": B x 3 x H x W in [0, 1], "det": [(cls_logits, ltrb, obj_logit) per stride 8/16/32]}.
 
     tasks selects what to compute: ("enhance", "detect") at deployment; one of them for single-task
     training batches (an enhancement batch has no boxes, a URPC batch has no clean reference).
     """
 
-    def __init__(self, nc: int = 4, pretrained: bool = True, mamba: int = 2, depths=(2, 2), neck: int = 96):
+    def __init__(self, nc: int = 4, pretrained: bool = True, mamba: int = 2, depths=(2, 2), neck: int = 96,
+                 skips: bool = True):
         super().__init__()
         self.nc = nc
         self.stem = ResNetStem(pretrained)
         self.stage4 = MambaStage(128, 192, depths[0], mamba)
         self.stage5 = MambaStage(192, 384, depths[1], mamba)
-        self.decoder = EnhancementDecoder()
+        self.decoder = EnhancementDecoder(skips=skips)
         self.neck = PAN(c=neck)
         self.head = DetectHead(nc, neck)
 
@@ -200,7 +215,7 @@ def compile_for_inference(model: nn.Module, mode: str = "reduce-overhead") -> nn
 def make_anchors(det, strides=STRIDES):
     """Cell centres in pixels (A, 2) and the stride of each (A,), in the order flatten_det uses."""
     pts, st = [], []
-    for (cls, _), s in zip(det, strides):
+    for (cls, *_), s in zip(det, strides):
         h, w = cls.shape[-2:]
         ys, xs = torch.meshgrid(torch.arange(h, device=cls.device), torch.arange(w, device=cls.device),
                                 indexing="ij")
@@ -210,12 +225,18 @@ def make_anchors(det, strides=STRIDES):
 
 
 def flatten_det(det, strides=STRIDES):
-    """-> class logits (B, A, nc) and boxes (B, A, 4) as x1 y1 x2 y2 in pixels."""
+    """-> class logits (B, A, nc), boxes (B, A, 4) as x1 y1 x2 y2 in pixels, objectness logits (B, A)."""
     pts, st = make_anchors(det, strides)
-    logits = torch.cat([c.flatten(2) for c, _ in det], 2).transpose(1, 2)
-    ltrb = torch.cat([r.flatten(2) for _, r in det], 2).transpose(1, 2).float() * st[None, :, None]
+    logits = torch.cat([c.flatten(2) for c, _, _ in det], 2).transpose(1, 2)
+    ltrb = torch.cat([r.flatten(2) for _, r, _ in det], 2).transpose(1, 2).float() * st[None, :, None]
+    obj = torch.cat([o.flatten(1) for _, _, o in det], 1)
     boxes = torch.cat([pts - ltrb[..., :2], pts + ltrb[..., 2:]], -1)
-    return logits, boxes
+    return logits, boxes, obj
+
+
+def det_scores(logits: torch.Tensor, obj: torch.Tensor) -> torch.Tensor:
+    """Confidence per class = sigmoid(class) * sigmoid(objectness), (B, A, nc)."""
+    return logits.float().sigmoid() * obj.float().sigmoid().unsqueeze(-1)
 
 
 @torch.no_grad()
@@ -223,8 +244,8 @@ def postprocess(det, conf: float = 0.25, iou: float = 0.6, max_det: int = 300):
     """Per image: (n, 6) tensor [x1, y1, x2, y2, score, class], after class-wise NMS."""
     from torchvision.ops import batched_nms
 
-    logits, boxes = flatten_det(det)
-    scores = logits.float().sigmoid()
+    logits, boxes, obj = flatten_det(det)
+    scores = det_scores(logits, obj)
     out = []
     for s, b in zip(scores, boxes):
         idx, cls = (s > conf).nonzero(as_tuple=True)

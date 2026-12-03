@@ -20,7 +20,8 @@ Rows:
   unimamba                   the whole UniMamba: enhanced image + detection outputs, without NMS
   unimamba + NMS             the same with box decoding and NMS (the full PER-3 path)
   ... (compiled)             the same after torch.compile (--compile, GPU only): fuses the small Mamba-2 ops
-                             and replays them as a CUDA graph; how UniMamba is meant to be deployed
+                             and replays them as a CUDA graph; how UniMamba is meant to be deployed. The
+                             baselines get compiled rows too, so the comparison is like for like (PER-4)
 
 The mamba rows are only the Mamba blocks; the unimamba rows are the full model PER-3 is about.
 
@@ -179,6 +180,20 @@ def run(a: argparse.Namespace) -> dict:
         add("unimamba (compiled)", lambda x: umc(x), img, count_params(um), f"torch.compile, no NMS, {note}")
         add("unimamba + NMS (compiled)", lambda x: postprocess(umc(x)["det"]), img, count_params(um),
             f"torch.compile + NMS, {note}")
+        # the baselines compiled the same way, so the PER-4 speed comparison is like for like
+        print("  compiling the baselines ...", flush=True)
+        try:
+            fc = compile_for_inference(funie)
+            add("funie_gan (compiled)", lambda x: fc(x * 2 - 1), img, count_params(funie), "torch.compile")
+            if yolo is not None:
+                yc = compile_for_inference(yolo)
+                tsc = lambda x: yc((fc(x * 2 - 1) + 1) / 2)  # noqa: E731
+                add("yolov8s (compiled)", lambda x: yc(x), img, count_params(yolo), "torch.compile, no NMS")
+                add("two_stage (compiled)", tsc, img, both, "torch.compile, no NMS")
+                if a.yolo:
+                    add("two_stage + NMS (compiled)", lambda x: nms(tsc(x)), img, both, "torch.compile, trained weights")
+        except Exception as e:  # noqa: BLE001  (a baseline that does not compile must not lose the other rows)
+            print(f"  compiling a baseline failed ({type(e).__name__}: {str(e)[:120]}); rows skipped", flush=True)
 
     return {
         "date": datetime.now().isoformat(timespec="seconds"),

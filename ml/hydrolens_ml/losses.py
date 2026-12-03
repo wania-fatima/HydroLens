@@ -1,9 +1,11 @@
 """Training losses for UniMamba.
 
 Enhancement (paired UIEB / EUVP batches):  L1 + (1 - SSIM) + VGG perceptual            (FE-3a.3)
-Detection   (URPC2020 batches):            task-aligned assignment, CIoU box loss and an IoU-aware
-                                           BCE class loss (the class score is trained towards the
-                                           box quality, as in TOOD / YOLOv8; no objectness branch)
+Detection   (URPC2020 batches):            task-aligned assignment (TOOD), then              (FE-3b.3)
+                                           box:        1 - CIoU
+                                           species:    focal loss (Lin et al., 2017)
+                                           objectness: quality focal loss (Li et al., 2020): the
+                                                       target is the box's IoU-aware quality
 Joint:      fixed weights, or learned uncertainty weighting (Kendall et al., 2018) for the ablation.
 """
 from __future__ import annotations
@@ -14,7 +16,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from hydrolens_ml.models.unimamba import flatten_det, make_anchors
+from hydrolens_ml.models.unimamba import det_scores, flatten_det, make_anchors
 
 
 # ---------------------------------------------------------------- boxes
@@ -95,35 +97,56 @@ def task_aligned_assign(scores, boxes, points, gt_cls, gt_box, topk: int = 10, a
     return fg, tbox, tscore
 
 
-class DetectionLoss(nn.Module):
-    """Sum over the batch of box (1 - CIoU) and IoU-aware BCE class losses, normalised by the total target
-    score (as in YOLOv8). Returns (loss, {"box": .., "cls": ..})."""
+def focal_loss(logits: torch.Tensor, target: torch.Tensor, gamma: float = 2.0, alpha: float = 0.25) -> torch.Tensor:
+    """Sigmoid focal loss (Lin et al., 2017, RetinaNet) with 0/1 targets, summed."""
+    p = logits.sigmoid()
+    ce = F.binary_cross_entropy_with_logits(logits, target, reduction="none")
+    p_t = p * target + (1 - p) * (1 - target)
+    a_t = alpha * target + (1 - alpha) * (1 - target)
+    return (a_t * (1 - p_t) ** gamma * ce).sum()
 
-    def __init__(self, nc: int, box_gain: float = 7.5, cls_gain: float = 0.5, topk: int = 10):
+
+def quality_focal_loss(logits: torch.Tensor, target: torch.Tensor, beta: float = 2.0) -> torch.Tensor:
+    """Quality focal loss (Li et al., 2020, GFL): focal loss for soft targets in [0, 1], summed.
+    BCE towards the target, scaled by |target - p|^beta so easy, already-right cells count little."""
+    p = logits.sigmoid()
+    ce = F.binary_cross_entropy_with_logits(logits, target, reduction="none")
+    return (ce * (target - p).abs().pow(beta)).sum()
+
+
+class DetectionLoss(nn.Module):
+    """box (1 - CIoU) + species focal loss + objectness quality focal loss, each summed over the batch and
+    divided by the number of positive cells (as in YOLOX). Returns (loss, {"box", "cls", "obj"})."""
+
+    def __init__(self, nc: int, box_gain: float = 5.0, cls_gain: float = 1.0, obj_gain: float = 1.0,
+                 topk: int = 10):
         super().__init__()
-        self.nc, self.box_gain, self.cls_gain, self.topk = nc, box_gain, cls_gain, topk
+        self.nc, self.topk = nc, topk
+        self.box_gain, self.cls_gain, self.obj_gain = box_gain, cls_gain, obj_gain
 
     def forward(self, det, targets: torch.Tensor, size: int):
-        logits, boxes = flatten_det(det)                                      # (B, A, nc), (B, A, 4)
+        logits, boxes, obj = flatten_det(det)                                 # (B, A, nc), (B, A, 4), (B, A)
         points, _ = make_anchors(det)
-        logits = logits.float()
+        logits, obj = logits.float(), obj.float()
+        scores = det_scores(logits.detach(), obj.detach())
         tgt = targets_to_xyxy(targets.to(logits.device).float(), size)
         fgs, tboxes, tscores = [], [], []
         for i in range(len(logits)):
             t = tgt[tgt[:, 0] == i]
-            fg, tb, ts = task_aligned_assign(logits[i].detach().sigmoid(), boxes[i].detach(), points,
-                                             t[:, 1].long(), t[:, 2:6], self.topk)
+            fg, tb, ts = task_aligned_assign(scores[i], boxes[i].detach(), points, t[:, 1].long(), t[:, 2:6],
+                                             self.topk)
             fgs.append(fg), tboxes.append(tb), tscores.append(ts)
         fg, tbox, tscore = torch.stack(fgs), torch.stack(tboxes), torch.stack(tscores)
-        norm = tscore.sum().clamp(min=1.0)
+        n_pos = fg.sum().clamp(min=1).float()
 
-        cls = F.binary_cross_entropy_with_logits(logits, tscore, reduction="sum") / norm
+        cls = focal_loss(logits, (tscore > 0).float()) / n_pos        # which species: hard 0/1 targets
+        obj_l = quality_focal_loss(obj, tscore.amax(-1)) / n_pos      # how good the box is: IoU-aware quality
         if fg.any():
-            weight = tscore.sum(-1)[fg]
-            box = ((1.0 - ciou(boxes[fg], tbox[fg])) * weight).sum() / norm
+            box = (1.0 - ciou(boxes[fg], tbox[fg])).sum() / n_pos
         else:
             box = boxes.sum() * 0.0
-        return self.box_gain * box + self.cls_gain * cls, {"box": box.detach(), "cls": cls.detach()}
+        loss = self.box_gain * box + self.cls_gain * cls + self.obj_gain * obj_l
+        return loss, {"box": box.detach(), "cls": cls.detach(), "obj": obj_l.detach()}
 
 
 # ---------------------------------------------------------------- enhancement

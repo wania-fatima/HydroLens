@@ -33,6 +33,7 @@ def main(argv=None):
     p.add_argument("--enh-size", type=int, default=256)
     p.add_argument("--workers", type=int, default=2)
     p.add_argument("--limit", type=int, default=0)
+    p.add_argument("--name", default="unimamba", help="row name in the tables (e.g. unimamba_no_skips)")
     a = p.parse_args(argv)
     a.out.mkdir(parents=True, exist_ok=True)
     device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -41,8 +42,11 @@ def main(argv=None):
     ds = PairedEnhancementDataset.uieb("test", size=a.enh_size, train=False)
     if a.limit:
         ds = Subset(ds, range(min(a.limit, len(ds))))
-    enh = evaluate_enhancement(model, DataLoader(ds, 8, num_workers=a.workers), device, full=True)
-    det = evaluate_detection(model, "test", a.imgsz, device=device, workers=a.workers, limit=a.limit)
+    # a single-task ablation model (--tasks detect / enhance) is scored only on the task it learned
+    enh = (evaluate_enhancement(model, DataLoader(ds, 8, num_workers=a.workers), device, full=True)
+           if model.tasks in ("both", "enhance") else None)
+    det = (evaluate_detection(model, "test", a.imgsz, device=device, workers=a.workers, limit=a.limit)
+           if model.tasks in ("both", "detect") else None)
 
     x = torch.stack([ds[i][0] for i in range(min(6, len(ds)))])
     y = torch.stack([ds[i][1] for i in range(min(6, len(ds)))])
@@ -56,7 +60,10 @@ def main(argv=None):
             j = a.baselines / f / "results.json"
             if j.exists():
                 rows.update(json.loads(j.read_text())["results"])
-    enh_rows["unimamba"], det_rows["unimamba"] = enh, det
+    if enh:
+        enh_rows[a.name] = enh
+    if det:
+        det_rows[a.name] = det
     (a.out / "results.json").write_text(json.dumps({"weights": str(a.weights), "enhancement": enh_rows,
                                                     "detection": det_rows}, indent=2))
 

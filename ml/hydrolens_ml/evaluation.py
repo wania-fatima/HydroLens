@@ -12,10 +12,12 @@ from hydrolens_ml.models.unimamba import UniMamba, postprocess
 
 
 def load_unimamba(ckpt, device: str = "cpu") -> UniMamba:
-    """A UniMamba from best.pt / last.pt of scripts.train_unimamba (EMA weights when present)."""
+    """A UniMamba from best.pt / last.pt of scripts.train_unimamba (EMA weights when present).
+    model.tasks tells which heads were trained ("both", "detect" or "enhance")."""
     ck = torch.load(ckpt, map_location="cpu", weights_only=False)
     model = UniMamba(**{**ck["config"], "pretrained": False})
     model.load_state_dict(ck.get("ema") or ck["state_dict"])
+    model.tasks = ck.get("tasks", "both")
     return model.to(device).eval()
 
 
