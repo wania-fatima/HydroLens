@@ -10,7 +10,7 @@ from app.config import get_settings
 from app.database import engine
 from app.inference import get_predictor
 from app import worker
-from app.routers import auth, batches, images
+from app.routers import auth, batches, history, images
 
 settings = get_settings()
 
@@ -35,6 +35,7 @@ app.add_middleware(
 app.include_router(auth.router, prefix=settings.api_prefix)
 app.include_router(images.router, prefix=settings.api_prefix)
 app.include_router(batches.router, prefix=settings.api_prefix)
+app.include_router(history.router, prefix=settings.api_prefix)
 
 _FIELD_HINTS = {"email": "Please enter a valid email address."}
 

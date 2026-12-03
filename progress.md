@@ -16,15 +16,15 @@ session (newest entries at the bottom of each phase; the **Current status** box 
 | Phase 0: foundation | ✅ Done |
 | Phase 1: baselines | 🟡 FUnIE-GAN trained and scored ✅; YOLOv8 paused (Colab GPU quota); **moving to Kaggle** (`02_kaggle_baselines.ipynb`) |
 | Results tables (Phase 1) | Enhancement ✅ filled in below; detection ⏳ after step 4 |
-| Web app | **M1, M2, M3, M4, M5, M7 ✅** (only M6 History left), mockup theme ✅; placeholder model (`stub-grayworld-0.1`) |
-| Tests / CI | 48 backend + 27 frontend + 15 ML tests; **GitHub Actions CI passing** ✅ |
+| Web app | **All 7 modules ✅** (M6 History + retention rules done 2026-12-03), mockup theme ✅; placeholder model (`stub-grayworld-0.1`) |
+| Tests / CI | 59 backend + 35 frontend + 15 ML tests; **GitHub Actions CI passing** ✅ |
 | Speed/size benchmark | `scripts/benchmark.py` ✅ (branch `ml/benchmark-script`); CPU run done, **T4 run (notebook step 5) pending** |
 | Committee question (history retention) | Answered in `docs/data_retention.md` ✅; Guest 24-hour deletion implemented ✅ |
 
 **Next action (user):** set up Kaggle (steps at the top of `ml/notebooks/02_kaggle_baselines.ipynb`), Save & Run All,
 send the results cell. Click through
 Upload → Result (try Before / After) → Compare → Export, and Batch Processing, at http://localhost:3000.
-**Next action (Claude):** M6 History (with the retention rules), then UniMamba design (Phase 2).
+**Next action (Claude):** UniMamba design (Phase 2), starting with the Mamba speed question from the benchmark.
 
 ---
 
@@ -36,7 +36,7 @@ Upload → Result (try Before / After) → Compare → Export, and Batch Process
 | 1 | Two-stage baseline: FUnIE-GAN + YOLOv8, fixed evaluation protocol | FE-3b.5, BO-9 | 🟡 |
 | 2 | UniMamba model: shared VMamba-style backbone (2D selective scan) + enhancement decoder + FPN detection head, partial-supervision multi-task training | Module 3/3a/3b, BO-1–BO-4 | ⏳ |
 | 3 | Evaluation: UniMamba vs baseline (accuracy, params, FPS), ablations, failure cases | Module 8, BO-7, BO-9–BO-11 | ⏳ |
-| 4 | Web platform: auth + roles (M1), upload (M3), dashboard (M2), batch queue (M4), comparison viewer (M5), history (M6), export (M7) | Modules 1, 2, 4–7, FR1–FR7 | 🟡 all but M6 done |
+| 4 | Web platform: auth + roles (M1), upload (M3), dashboard (M2), batch queue (M4), comparison viewer (M5), history (M6), export (M7) | Modules 1, 2, 4–7, FR1–FR7 | ✅ all modules (real model plugs in after Phase 2) |
 | 5 | Non-functional checks (REL, USE, PER, SEC, POR), deployment guide, report, viva | Ch. 2.3 | ⏳ |
 
 Phase 1b (serving FUnIE-GAN + YOLOv8 in the web app) was **dropped**: SRS SI-5 says Ultralytics YOLO is
@@ -407,6 +407,48 @@ privacy, guest limit per batch image, export content and file names, 24-hour gue
 `frontend/src/test/viewers.test.jsx` (zoom keeps the cursor point fixed, zoom limits, pan clamping, slider,
 highlight). **End-to-end in Docker:** a guest batch of 3 real UIEB images → positions 1, 2, 3 → all completed,
 100%; JSON export downloaded with the right name and content.
+
+### M6: Processing History and Archive ✅ (2026-12-03): Module 7, FR6.1–FR6.3 + retention rules
+**Why the extras:** the committee asked how long a Researcher's history is kept; `docs/data_retention.md` answered
+with a tiered design and proposed FR6.4–FR6.6 and REL-5. M6 implements that design, not only the grid.
+
+**Backend** (`backend/app/routers/history.py`, Researchers only: Guests get 403 (FR1.5), other users' ids 404 (SEC-1))
+| Endpoint | What it does |
+|---|---|
+| `GET /history` | Processed images (queued, processing, completed, failed; never-processed uploads are not history), **newest first**, page by page (24, max 60), filter `status=all/completed/failed/in_progress`, search `q` on file name (case-insensitive; `%` and `_` are literal). Each card: thumbnail, date, status, detections, **species counts**, batch name, failure reason, and whether the enhanced PNG is still cached (FR6.1, FR6.2) |
+| `GET /history/usage` | Bytes used (all of the user's files), quota (10 GB), percent, **warning at 80%**, the retention settings (FR6.6) |
+| `DELETE /history/{id}` | Deletes the item and every file; 409 while it is still queued or processing (FR6.5) |
+| `GET /history/export` | **Whole history as a ZIP**: `history.json` (`hydrolens-history/1`, every item with detections) + per item `input.jpg`, `enhanced.png` (if cached) and `detections.json` (FR6.5) |
+| View (FR6.3) | The card opens the existing result page `/results/{id}` (enhanced image + boxes) |
+
+**Retention tiers** (`worker.cleanup_researcher_data()`, runs with the Guest clean-up every 10 min, logs every action, REL-4):
+| Tier | Rule | Setting |
+|---|---|---|
+| Whole item | deleted after 5 years | `HISTORY_RETENTION_YEARS=5` |
+| Enhanced PNG | deleted when not opened for 90 days; **rebuilt on the next View** from the kept 1024 px input (REL-5) | `ENHANCED_CACHE_DAYS=90` (timer restarts on every view: new `images.last_viewed_at`) |
+| Original upload | deleted after 30 days (the 1024 px processed image stays); uploads never processed are deleted entirely | `ORIGINAL_RETENTION_DAYS=30` |
+| Queued / processing | never touched | – |
+
+Migration `9d3f6b21c8e4`: `images.last_viewed_at`, index `(user_id, created_at)` for fast paging over years, and
+`original_path` / `enhanced_path` may now be empty after expiry. Ran on PostgreSQL in Docker; up/down/up checked on SQLite.
+
+**Frontend** (`frontend/src/pages/HistoryPage.jsx`, mockup M6): 3-column card grid (thumbnail, name, ENHANCED /
+FAILED badge, "22 Oct 2026 • 4 detections", species dots, View), search box (debounced), status filter, Load more,
+storage bar + 80% warning, **Export all (ZIP)**, delete with an inline "Delete this image?" confirmation, empty
+state with an Upload link, a short note explaining the retention rules, and the Guest lock screen.
+
+**Tests:** `backend/tests/test_history.py` (11): order and card fields, privacy and Guest 403, paging/filter/search
+(incl. literal `%` and `_`), View opens the full result, delete removes files and refuses queued items, ZIP
+contents, usage and the 80% warning, all retention tiers at once (and idempotent), a recently viewed image stays
+cached, **an expired enhanced PNG is rebuilt pixel-identical** (REL-5), busy images never cleaned.
+`frontend/src/test/history.test.jsx` (8): helpers, card content, failed card, delete confirmation, Guest lock,
+list + 80% warning + delete, and `/history` through the real app routes.
+**End to end in Docker (PostgreSQL):** 3 uploads → history newest first, search, usage 6.4 MB, ZIP with JSON and
+images, delete, Guest 403; screenshot of the page checked against mockup M6.
+
+**Problem met:** a scripted edit silently failed to add the `HistoryPage` import in `App.jsx`; the unit tests
+passed because they render the page directly, but the real app showed a blank screen. Found with the headless-Chrome
+screenshot; fixed, and the new routing test now catches it.
 
 ---
 

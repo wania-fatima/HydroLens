@@ -50,6 +50,13 @@ class Settings(BaseSettings):
     # Data retention (docs/data_retention.md). Guests have no history, so their data is deleted (SEC-7).
     guest_retention_hours: int = 24
     cleanup_interval_minutes: int = 10
+    # Researcher history tiers: the record + 1024 px input are kept for the whole period, the enhanced
+    # PNG while it is being used (then rebuilt on demand, REL-5), the original upload for a month.
+    history_retention_years: int = 5
+    enhanced_cache_days: int = 90  # counted from the last time the enhanced image was opened
+    original_retention_days: int = 30
+    user_storage_quota_gb: float = 10
+    storage_warning_percent: int = 80
 
     # Storage for originals, enhanced outputs and thumbnails
     storage_dir: Path = BACKEND_DIR / "storage"

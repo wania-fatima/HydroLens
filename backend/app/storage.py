@@ -54,3 +54,13 @@ def delete(*keys: str | None) -> None:
                 path(key).unlink(missing_ok=True)
             except ValueError:
                 pass
+
+
+def size(key: str | None) -> int:
+    """Bytes used by a stored file; 0 if there is none (expired, deleted, or never made)."""
+    if not key:
+        return 0
+    try:
+        return path(key).stat().st_size
+    except (OSError, ValueError):
+        return 0

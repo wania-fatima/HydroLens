@@ -11,7 +11,7 @@ results         model output for an image: enhanced PNG path, detections JSON, s
 """
 from datetime import datetime, timezone
 
-from sqlalchemy import JSON, DateTime, Float, ForeignKey, Integer, String, Text
+from sqlalchemy import JSON, DateTime, Float, ForeignKey, Index, Integer, String, Text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.database import Base
@@ -73,6 +73,8 @@ class Batch(Base):
 
 class Image(Base):
     __tablename__ = "images"
+    # History page by page, newest first, for one user (FR6.1): fast even after years of use
+    __table_args__ = (Index("ix_images_user_created", "user_id", "created_at"),)
 
     id: Mapped[int] = mapped_column(primary_key=True)
     # Exactly one of user_id / guest_id is set.
@@ -82,7 +84,7 @@ class Image(Base):
     batch_id: Mapped[int | None] = mapped_column(ForeignKey("batches.id", ondelete="SET NULL"), index=True)
 
     original_filename: Mapped[str] = mapped_column(String(255))
-    original_path: Mapped[str] = mapped_column(String(500))
+    original_path: Mapped[str | None] = mapped_column(String(500))  # None once past original_retention_days
     processed_path: Mapped[str | None] = mapped_column(String(500))  # resized to 1024 longest side
     thumbnail_path: Mapped[str | None] = mapped_column(String(500))
     width: Mapped[int | None] = mapped_column(Integer)  # processed size
@@ -95,6 +97,7 @@ class Image(Base):
     queued_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), index=True)
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_viewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))  # enhanced image opened
 
     user: Mapped[User | None] = relationship(back_populates="images")
     batch: Mapped[Batch | None] = relationship(back_populates="images")
@@ -106,7 +109,7 @@ class Result(Base):
 
     id: Mapped[int] = mapped_column(primary_key=True)
     image_id: Mapped[int] = mapped_column(ForeignKey("images.id", ondelete="CASCADE"), unique=True)
-    enhanced_path: Mapped[str] = mapped_column(String(500))
+    enhanced_path: Mapped[str | None] = mapped_column(String(500))  # None once the cache expired (REL-5)
     # List of {class_id, class_name, confidence, bbox: {x1, y1, x2, y2}} in processed-image pixels
     detections: Mapped[list] = mapped_column(JSON, default=list)
     num_detections: Mapped[int] = mapped_column(Integer, default=0)

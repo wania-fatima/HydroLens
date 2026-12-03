@@ -5,7 +5,7 @@ POST   /images/{id}/process     queue it for the model                        FR
 GET    /images/{id}             status, queue position, and the result        FR3.11, FR3.12
 DELETE /images/{id}             remove an upload that was not processed       FR3.8
 GET    /images/{id}/original    processed input image (1024 px)               FR5.1
-GET    /images/{id}/enhanced    enhanced PNG                                  FR7.2
+GET    /images/{id}/enhanced    enhanced PNG (rebuilt if its cache expired)   FR7.2, REL-5
 GET    /images/{id}/thumbnail   256 px thumbnail                              FR3.6
 GET    /images/{id}/export      detection results as a JSON file              FR7.3
 GET    /uploads/quota           Guest uploads left this hour                  FR3.9
@@ -206,13 +206,25 @@ def image_file(image_id: int, kind: str, p: Principal = Depends(get_principal), 
         if img.result is None:
             raise HTTPException(status.HTTP_404_NOT_FOUND, detail="This image has not been processed yet.")
         key, media = img.result.enhanced_path, "image/png"
+        if not (key and storage.path(key).exists()):  # cache expired (docs/data_retention.md): rebuild
+            if not (img.processed_path and storage.path(img.processed_path).exists()):
+                raise HTTPException(status.HTTP_404_NOT_FOUND, detail="File no longer available.")
+            try:
+                key = worker.regenerate_enhanced(db, img)
+            except Exception:
+                worker.log.exception("Regenerating image_id=%s failed", img.id)
+                raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE,
+                                    detail="The enhanced image is being rebuilt from your history but that failed. "
+                                           "Please try again in a moment.") from None
+        img.last_viewed_at = _now()  # keeps it in the enhanced cache for another ENHANCED_CACHE_DAYS
+        db.commit()
     elif kind in _FILES:
         attr, media = _FILES[kind]
         key = getattr(img, attr)
     else:
         raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Not found.")
-    path = storage.path(key)
-    if not path.exists():
+    path = storage.path(key) if key else None
+    if path is None or not path.exists():
         raise HTTPException(status.HTTP_404_NOT_FOUND, detail="File no longer available.")
     headers = {"Cache-Control": "private, max-age=3600"}
     if kind == "enhanced":  # FR7.2: one-click PNG download keeps a meaningful file name

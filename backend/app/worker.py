@@ -95,6 +95,76 @@ def process_next() -> bool:
         return True
 
 
+def regenerate_enhanced(db: Session, image: Image) -> str:
+    """REL-5: rebuild an enhanced PNG whose cache expired, from the kept 1024 px input.
+
+    The model is deterministic, so with the recorded model version the image is identical to the first
+    one. The stored detections are the record and are never changed here.
+    """
+    key, _, _ = _run_model(image)
+    version = get_predictor().version
+    if version != image.result.model_version:
+        log.warning("Regenerated image_id=%s with model %s (result was made with %s)",
+                    image.id, version, image.result.model_version)
+    image.result.enhanced_path = key
+    db.commit()
+    log.info("Retention: regenerated enhanced image for image_id=%s", image.id)
+    return key
+
+
+def cleanup_researcher_data(now: datetime | None = None) -> dict[str, int]:
+    """Enforce the Researcher retention tiers of docs/data_retention.md. Every action is logged (REL-4).
+
+    - whole history items older than history_retention_years are deleted;
+    - enhanced PNGs not opened for enhanced_cache_days are deleted (rebuilt on demand, REL-5);
+    - original uploads of processed images go after original_retention_days (the 1024 px input that
+      the model used is kept), and uploads that were never processed are deleted entirely.
+    Images that are queued or processing are never touched.
+    """
+    now = now or _now()
+    busy = [ImageStatus.QUEUED, ImageStatus.PROCESSING]
+    mine = (Image.user_id.is_not(None), Image.status.not_in(busy))
+    counts = {"expired_items": 0, "enhanced_cache": 0, "originals": 0, "unprocessed_uploads": 0}
+    with SessionLocal() as db:
+        cutoff = now - timedelta(days=365 * settings.history_retention_years)
+        for img in db.scalars(select(Image).where(*mine, Image.created_at < cutoff)).all():
+            delete_image(db, img)
+            log.info("Retention: deleted image_id=%s (older than %d years)", img.id, settings.history_retention_years)
+            counts["expired_items"] += 1
+        db.flush()  # the session does not autoflush: make the deletions visible to the next queries
+
+        cutoff = now - timedelta(days=settings.enhanced_cache_days)
+        for r in db.scalars(select(Result).join(Image).where(
+                *mine, Result.enhanced_path.is_not(None),
+                func.coalesce(Image.last_viewed_at, Image.completed_at, Image.created_at) < cutoff)).all():
+            storage.delete(r.enhanced_path)
+            r.enhanced_path = None
+            log.info("Retention: enhanced cache expired for image_id=%s", r.image_id)
+            counts["enhanced_cache"] += 1
+
+        cutoff = now - timedelta(days=settings.original_retention_days)
+        for img in db.scalars(select(Image).where(*mine, Image.created_at < cutoff,
+                                                  Image.original_path.is_not(None))).all():
+            if img.status == ImageStatus.UPLOADED:  # never processed: nothing in history to keep
+                delete_image(db, img)
+                counts["unprocessed_uploads"] += 1
+                log.info("Retention: deleted unprocessed upload image_id=%s", img.id)
+            else:
+                storage.delete(img.original_path)
+                img.original_path = None
+                counts["originals"] += 1
+                log.info("Retention: deleted original upload of image_id=%s", img.id)
+        db.commit()
+    return counts
+
+
+def delete_image(db: Session, img: Image) -> None:
+    """Remove an image, its result and all of its files (caller commits)."""
+    storage.delete(img.original_path, img.processed_path, img.thumbnail_path,
+                   img.result.enhanced_path if img.result else None)
+    db.delete(img)
+
+
 def cleanup_guest_data(now: datetime | None = None) -> int:
     """Delete Guest images (files, results, batches) older than guest_retention_hours (SEC-7).
 
@@ -106,9 +176,7 @@ def cleanup_guest_data(now: datetime | None = None) -> int:
             Image.guest_id.is_not(None), Image.created_at < cutoff,
             Image.status.not_in([ImageStatus.QUEUED, ImageStatus.PROCESSING]))).all()
         for img in old:
-            storage.delete(img.original_path, img.processed_path, img.thumbnail_path,
-                           img.result.enhanced_path if img.result else None)
-            db.delete(img)
+            delete_image(db, img)
         db.flush()
         empty = db.scalars(select(Batch).where(Batch.guest_id.is_not(None), Batch.created_at < cutoff,
                                                ~Batch.images.any())).all()
@@ -129,6 +197,7 @@ def _loop() -> None:
                     return
             if time.monotonic() >= next_cleanup:
                 cleanup_guest_data()
+                cleanup_researcher_data()
                 next_cleanup = time.monotonic() + settings.cleanup_interval_minutes * 60
         except Exception:  # database briefly unavailable, etc.: retry shortly
             log.exception("Worker loop error")

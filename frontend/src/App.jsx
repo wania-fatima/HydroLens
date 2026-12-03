@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Link, Navigate, Route, Routes, useLocation } from "react-router-dom";
+import { Navigate, Route, Routes, useLocation } from "react-router-dom";
 import { api } from "./api.js";
 import Layout from "./components/Layout.jsx";
 import { SPECIES_COLORS } from "./constants.js";
@@ -7,9 +7,9 @@ import AuthPage from "./pages/AuthPage.jsx";
 import BatchPage from "./pages/BatchPage.jsx";
 import ComparePage from "./pages/ComparePage.jsx";
 import ExportPage from "./pages/ExportPage.jsx";
+import HistoryPage from "./pages/HistoryPage.jsx";
 import ResultPage from "./pages/ResultPage.jsx";
 import UploadPage from "./pages/UploadPage.jsx";
-import { Lock } from "lucide-react";
 import { Droplet } from "./components/Logo.jsx";
 import { useAuthState, useSession } from "./session.js";
 
@@ -74,24 +74,6 @@ function ComingSoon({ title, module }) {
   );
 }
 
-function History() {
-  const session = useSession();
-  if (session?.role === "guest") {
-    // FR1.5: Guests cannot use processing history
-    return (
-      <>
-        <h1>Processing History</h1>
-        <section className="card locked">
-          <h2>🔒 History needs an account</h2>
-          <p>Guests have no saved history. Create a free Researcher account to keep every result.</p>
-          <Link className="btn btn-primary" to="/login">Create an account</Link>
-        </section>
-      </>
-    );
-  }
-  return <ComingSoon title="Processing History" module="Module 7 (M6)" />;
-}
-
 export default function App() {
   const { ready, session } = useAuthState();
   if (!ready) {
@@ -113,7 +95,7 @@ export default function App() {
         <Route path="results/:id/export" element={<ExportPage />} />
         <Route path="batch" element={<BatchPage />} />
         <Route path="batch/:id" element={<BatchPage />} />
-        <Route path="history" element={<History />} />
+        <Route path="history" element={<HistoryPage />} />
         <Route path="support" element={<ComingSoon title="Support" module="a later phase" />} />
       </Route>
       <Route path="*" element={<Navigate to="/" replace />} />
