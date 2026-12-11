@@ -3,11 +3,26 @@
     python -m scripts.train_unimamba --out /kaggle/working/runs/unimamba --max-hours 11.5
     python -m scripts.train_unimamba --out /tmp/smoke --epochs 1 --limit 16 --batch 2 --no-pretrained   # CPU check
 
-Partial supervision: no dataset has both clean references and boxes, so every step takes
+Partial supervision (disjoint datasets): no dataset has both clean references and boxes, so every step takes
   * one URPC2020 batch (mosaic, 640 px)      -> detection loss only
   * one paired batch, EUVP + UIEB-train (256) -> enhancement loss only
-and one backward pass on  w_det * L_det + w_enh * L_enh  (or learned uncertainty weights, --uncertainty).
-Both tasks update the shared backbone; neither needs labels for the other.
+and one backward pass on  w_det * L_det + w_enh * L_enh.  Both tasks update the shared backbone; neither needs
+labels for the other. One epoch = one pass over URPC train; the enhancement loader cycles endlessly, so the
+different dataset sizes do not matter. UIEB-train is repeated --uieb-repeat times (default 6) because EUVP would
+otherwise be 94% of the pairs while the enhancement test set is UIEB.
+
+Task weighting (--weighting), so the enhancement task cannot take over the shared features:
+  gradnorm    (default) GradNorm (Chen et al., 2018): the weights are adapted every step so the two tasks' gradients
+              on the last shared layer stay balanced, scaled by how fast each task is learning
+  uncertainty learned homoscedastic-uncertainty weights (Kendall et al., 2018)
+  fixed       --w-det / --w-enh
+Every --conflict-every steps the cosine similarity between the detection and enhancement gradients is measured on
+each shared stage (stem, stage4, stage5) and logged per epoch (cos_*): negative values mean the tasks pull the
+shared weights in opposite directions.
+
+GPU memory: mixed precision (FP16 autocast + loss scaling) on by default; enhancement batches at 256 px;
+--grad-checkpoint recomputes the SS2D blocks in the backward pass; --accum N accumulates N steps per optimiser step
+(effective batch N x --batch). scripts/memcheck_unimamba.py measures the peak memory of each option.
 
 Validation after each epoch on URPC valid (mAP@0.5) and UIEB val (PSNR / SSIM), with the EMA weights.
 best.pt = the epoch with the highest  fitness = (mAP@0.5 / 0.78 + PSNR / 26) / 2,  each task scored
@@ -16,7 +31,7 @@ against its SRS target, so neither task can win by ruining the other.
 Ablations (BO-10 / FE-8.2), each a separate run with its own --out:
   (a) shared vs separate backbones:  --tasks detect  and  --tasks enhance  train two single-task models
                                      (same architecture, same iterations); compare with the shared run
-  (b) multi-task loss weighting:     --w-det / --w-enh (fixed), or --uncertainty (learned)
+  (b) multi-task loss weighting:     --weighting fixed / uncertainty / gradnorm
   (c) decoder skip connections:      --no-skips
 
 Resumable: if <out>/last.pt exists, training continues from it. --max-hours stops cleanly after the epoch
@@ -39,11 +54,12 @@ from hydrolens_ml import paths
 from hydrolens_ml.data.detection import MosaicDetectionDataset, detection_collate
 from hydrolens_ml.data.enhancement import PairedEnhancementDataset
 from hydrolens_ml.evaluation import evaluate_detection, evaluate_enhancement
-from hydrolens_ml.losses import DetectionLoss, EnhancementLoss, UncertaintyWeighting
+from hydrolens_ml.losses import DetectionLoss, EnhancementLoss, GradNorm, UncertaintyWeighting, task_grad_stats
 from hydrolens_ml.models.unimamba import UniMamba
 
 TARGET_MAP50, TARGET_PSNR = 0.78, 26.0   # SRS BO-3 / PER-2 and BO-2 / PER-1
 LOG_COLS = ["epoch", "lr", "loss", "det_box", "det_cls", "det_obj", "enh_l1", "enh_ssim", "enh_vgg", "w_det", "w_enh",
+            "cos_stem", "cos_stage4", "cos_stage5",
             "map50", "map50_95", "precision", "recall", "psnr", "ssim", "fitness", "minutes"]
 
 
@@ -61,7 +77,16 @@ def parse_args(argv=None):
     p.add_argument("--close-mosaic", type=int, default=10, help="last N epochs without mosaic")
     p.add_argument("--w-det", type=float, default=1.0)
     p.add_argument("--w-enh", type=float, default=1.0)
-    p.add_argument("--uncertainty", action="store_true", help="learn the task weights (ablation b)")
+    p.add_argument("--weighting", choices=("gradnorm", "uncertainty", "fixed"), default="gradnorm",
+                   help="multi-task loss weighting (ablation b)")
+    p.add_argument("--uncertainty", action="store_true", help="same as --weighting uncertainty (older notebooks)")
+    p.add_argument("--gradnorm-alpha", type=float, default=1.5, help="GradNorm restoring force (paper: 0.12-3)")
+    p.add_argument("--gradnorm-every", type=int, default=4,
+                   help="update the GradNorm weights every N steps (each update costs two partial backward passes)")
+    p.add_argument("--conflict-every", type=int, default=200, help="measure task-gradient cosine every N steps (0 = off)")
+    p.add_argument("--uieb-repeat", type=int, default=6, help="repeat UIEB-train N times in the enhancement mix")
+    p.add_argument("--grad-checkpoint", action="store_true", help="recompute SS2D blocks in backward (less VRAM)")
+    p.add_argument("--accum", type=int, default=1, help="gradient accumulation steps (effective batch = accum x batch)")
     p.add_argument("--tasks", choices=("both", "detect", "enhance"), default="both",
                    help="train one task only: the separate-backbone ablation (a)")
     p.add_argument("--no-skips", action="store_true", help="enhancement decoder without skip connections (ablation c)")
@@ -73,7 +98,12 @@ def parse_args(argv=None):
     p.add_argument("--limit", type=int, default=0, help="use only N images of each set (smoke test)")
     p.add_argument("--max-hours", type=float, default=None)
     p.add_argument("--no-amp", action="store_true")
-    return p.parse_args(argv)
+    a = p.parse_args(argv)
+    if a.uncertainty:
+        a.weighting = "uncertainty"
+    if a.tasks != "both":
+        a.weighting = "fixed"   # one task: nothing to balance
+    return a
 
 
 class ModelEMA:
@@ -117,12 +147,11 @@ def main(argv=None):
     torch.backends.cudnn.benchmark = True
     torch.manual_seed(0)
 
-    if a.uncertainty and a.tasks != "both":
-        raise SystemExit("--uncertainty needs both tasks")
     do_det, do_enh = a.tasks in ("both", "detect"), a.tasks in ("both", "enhance")
     det_ds = MosaicDetectionDataset("train", a.imgsz)
-    enh_ds = ConcatDataset([PairedEnhancementDataset.euvp(size=a.enh_size, train=True),
-                            PairedEnhancementDataset.uieb("train", size=a.enh_size, train=True)])
+    uieb_train = PairedEnhancementDataset.uieb("train", size=a.enh_size, train=True)
+    enh_ds = ConcatDataset([PairedEnhancementDataset.euvp(size=a.enh_size, train=True)]
+                           + [uieb_train] * max(1, a.uieb_repeat))
     enh_val = PairedEnhancementDataset.uieb("val", size=a.enh_size, train=False)
     if a.limit:
         det_ds = Subset(det_ds, range(a.limit))
@@ -138,11 +167,15 @@ def main(argv=None):
 
     config = {"nc": len(paths.SPECIES), "mamba": a.mamba, "depths": list(a.depths), "skips": not a.no_skips}
     model = UniMamba(**config, pretrained=not a.no_pretrained).to(device)
+    model.set_grad_checkpointing(a.grad_checkpoint)
     det_loss, enh_loss = DetectionLoss(model.nc), EnhancementLoss(vgg=not a.no_vgg).to(device)
-    uw = UncertaintyWeighting(2).to(device) if a.uncertainty else None
+    uw = UncertaintyWeighting(2).to(device) if a.weighting == "uncertainty" else None
+    gn = GradNorm(2, alpha=a.gradnorm_alpha).to(device) if a.weighting == "gradnorm" else None
+    gn_layer, shared = model.gradnorm_layer(), model.shared_groups()
     groups = param_groups(model, a.wd) + ([{"params": uw.parameters(), "weight_decay": 0.0}] if uw else [])
     opt = torch.optim.AdamW(groups, lr=a.lr, betas=(0.9, 0.999))
     total_iters = a.epochs * iters
+    accum = max(1, a.accum)
 
     def lr_at(it: int) -> float:  # linear warm-up, then cosine down to 1% of lr
         if it < a.warmup_iters:
@@ -160,6 +193,8 @@ def main(argv=None):
         opt.load_state_dict(ck["opt"]); scaler.load_state_dict(ck["scaler"])
         if uw and ck.get("uw"):
             uw.load_state_dict(ck["uw"])
+        if gn and ck.get("gn"):
+            gn.load_state_dict(ck["gn"])
         ema.updates, start, best = ck["ema_updates"], ck["epoch"] + 1, ck["best_fitness"]
         print(f"Resumed from epoch {ck['epoch']} (best fitness {best:.4f})")
     if start >= a.epochs:
@@ -168,7 +203,9 @@ def main(argv=None):
 
     n_params = sum(p.numel() for p in model.parameters()) / 1e6
     print(f"device={device} amp={amp} params={n_params:.2f}M tasks={a.tasks} skips={not a.no_skips} "
-          f"det_train={len(det_ds)} enh_train={len(enh_ds)} iters/epoch={iters} epochs={start}->{a.epochs}", flush=True)
+          f"weighting={a.weighting} grad_checkpoint={a.grad_checkpoint} accum={accum} "
+          f"det_train={len(det_ds)} enh_train={len(enh_ds)} (UIEB x{a.uieb_repeat}) iters/epoch={iters} "
+          f"epochs={start}->{a.epochs}", flush=True)
     fixed_x = torch.stack([enh_val[i][0] for i in range(min(4, len(enh_val)))])
     fixed_y = torch.stack([enh_val[i][1] for i in range(min(4, len(enh_val)))])
     zero = torch.zeros((), device=device)
@@ -182,7 +219,9 @@ def main(argv=None):
             mosaic_ds.mosaic = epoch < a.epochs - a.close_mosaic
             model.train()
             t0, sums, n = time.time(), torch.zeros(7), 0
+            cos_sum, cos_n = {k: 0.0 for k in shared}, 0
             det_it = iter(det_dl) if do_det else None
+            opt.zero_grad(set_to_none=True)
             for i in range(iters):
                 it = epoch * iters + i
                 for g in opt.param_groups:
@@ -198,14 +237,26 @@ def main(argv=None):
                         x, y = next(enh_iter)
                         l_enh, e = enh_loss(model(x.to(device, non_blocking=True), tasks=("enhance",))["enhanced"],
                                             y.to(device, non_blocking=True))
-                    loss = uw([l_det, l_enh]) if uw else a.w_det * l_det + a.w_enh * l_enh
-                opt.zero_grad(set_to_none=True)
-                scaler.scale(loss).backward()
-                scaler.unscale_(opt)
-                torch.nn.utils.clip_grad_norm_(model.parameters(), 10.0)
-                scaler.step(opt)
-                scaler.update()
-                ema.update(model)
+                    loss = uw([l_det, l_enh]) if uw else gn([l_det, l_enh]) if gn else a.w_det * l_det + a.w_enh * l_enh
+                both = do_det and do_enh
+                if gn and both and i % a.gradnorm_every == 0:   # per-task gradient norms on the last shared layer -> new task weights
+                    st = task_grad_stats([scaler.scale(l_det), scaler.scale(l_enh)], {"w": gn_layer},
+                                         scale=scaler.get_scale())["w"]
+                    gn.update([l_det.detach(), l_enh.detach()], [st["norm_det"], st["norm_enh"]])
+                if both and a.conflict_every and i % a.conflict_every == 0:
+                    st = task_grad_stats([scaler.scale(l_det), scaler.scale(l_enh)], shared, scale=scaler.get_scale())
+                    if all(math.isfinite(v["cos"]) for v in st.values()):
+                        for k in shared:
+                            cos_sum[k] += st[k]["cos"]
+                        cos_n += 1
+                scaler.scale(loss / accum).backward()
+                if (i + 1) % accum == 0 or i + 1 == iters:
+                    scaler.unscale_(opt)
+                    torch.nn.utils.clip_grad_norm_(model.parameters(), 10.0)
+                    scaler.step(opt)
+                    scaler.update()
+                    opt.zero_grad(set_to_none=True)
+                    ema.update(model)
                 sums += torch.stack([d["box"], d["cls"], d["obj"], e["l1"], e["ssim"], e["vgg"],
                                      loss.detach()]).float().cpu()
                 n += 1
@@ -228,9 +279,10 @@ def main(argv=None):
             save_image(torch.cat([fixed_x, out, fixed_y]), a.out / "samples" / f"epoch_{epoch:03d}.png",
                        nrow=len(fixed_x))
             m = (sums / max(n, 1)).tolist()
-            w = torch.exp(-uw.log_vars.detach()).tolist() if uw else [a.w_det, a.w_enh]
+            w = uw.weights() if uw else gn.weights() if gn else [a.w_det, a.w_enh]
+            cos = [round(cos_sum[k] / cos_n, 4) if cos_n else "" for k in shared]
             mins = (time.time() - t0) / 60
-            log.writerow([epoch, f"{lr_at(it):.2e}", *(round(x, 4) for x in [m[6], *m[:6], *w]),
+            log.writerow([epoch, f"{lr_at(it):.2e}", *(round(x, 4) for x in [m[6], *m[:6], *w]), *cos,
                           *(round(v[k], 4) for k in ("map50", "map50_95", "precision", "recall", "psnr", "ssim")),
                           round(fitness, 4), round(mins, 2)])
             fh.flush()
@@ -241,11 +293,13 @@ def main(argv=None):
                 torch.save({**ckpt, "state_dict": ema.ema.state_dict()}, a.out / "best.pt")
             torch.save({**ckpt, "state_dict": model.state_dict(), "ema": ema.ema.state_dict(),
                         "ema_updates": ema.updates, "opt": opt.state_dict(), "scaler": scaler.state_dict(),
-                        "uw": uw.state_dict() if uw else None, "best_fitness": best}, a.out / "last.pt.tmp")
+                        "uw": uw.state_dict() if uw else None, "gn": gn.state_dict() if gn else None,
+                        "best_fitness": best}, a.out / "last.pt.tmp")
             (a.out / "last.pt.tmp").replace(last)  # atomic: a disconnect mid-save cannot corrupt last.pt
             print(f"epoch {epoch}: loss {m[6]:.3f} | val mAP50 {v['map50']:.3f} mAP50-95 {v['map50_95']:.3f} "
                   f"| PSNR {v['psnr']:.2f} SSIM {v['ssim']:.3f} | fitness {fitness:.3f} (best {best:.3f}) "
-                  f"| {mins:.1f} min", flush=True)
+                  f"| w_det {w[0]:.2f} w_enh {w[1]:.2f} | grad cos " + " ".join(f"{k} {c}" for k, c in zip(shared, cos))
+                  + f" | {mins:.1f} min", flush=True)
             if a.max_hours and time.time() - t_start > a.max_hours * 3600 and epoch + 1 < a.epochs:
                 print(f"Stopping after {a.max_hours} h. Run the same command again to resume from last.pt.")
                 return

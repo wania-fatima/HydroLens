@@ -7,6 +7,12 @@ For each URPC batch size, runs a few full training steps (detection batch at 640
 peak GPU memory, seconds per step and the hours 120 epochs would take (5,543 URPC training images).
 Memory and speed do not depend on the image content, so random data gives the real numbers.
 Choose the largest batch that stays under ~13 GB of the T4's 15 GB.
+
+Each batch size is run in three memory modes, which gives the VRAM table for the report:
+  fp32        no mixed precision (reference)
+  amp         FP16 autocast + loss scaling (the training default)
+  amp+ckpt    amp + gradient checkpointing of the SS2D blocks (--grad-checkpoint)
+Gradient accumulation (--accum N) needs the memory of one micro-batch, so it is not a separate row.
 """
 from __future__ import annotations
 
@@ -39,22 +45,25 @@ def main(argv=None):
     p.add_argument("--enh-size", type=int, default=256)
     p.add_argument("--epochs", type=int, default=120)
     p.add_argument("--steps", type=int, default=6)
+    p.add_argument("--modes", nargs="+", default=["fp32", "amp", "amp+ckpt"], choices=("fp32", "amp", "amp+ckpt"))
     a = p.parse_args(argv)
     if not torch.cuda.is_available():
         raise SystemExit("No GPU: this check is for the training GPU (Kaggle T4).")
     dev = "cuda"
     total = torch.cuda.get_device_properties(0).total_memory / 2**30
     print(f"{torch.cuda.get_device_name(0)}, {total:.1f} GB. Enhancement batch {a.enh_batch} at {a.enh_size} px.")
-    print(f"{'batch':>5} {'peak GB':>8} {'s/step':>7} {'h for ' + str(a.epochs) + ' epochs':>16}")
+    print(f"{'batch':>5} {'mode':>9} {'peak GB':>8} {'s/step':>7} {'h for ' + str(a.epochs) + ' epochs':>16}")
     enh_loss = EnhancementLoss().to(dev)
-    for bs in a.batches:
+    for bs, mode in [(b, m) for b in a.batches for m in a.modes]:
+        use_amp = mode != "fp32"
         model = opt = None
         torch.cuda.empty_cache()
         torch.cuda.reset_peak_memory_stats()
         try:
             model = UniMamba(pretrained=False).to(dev).train()
+            model.set_grad_checkpointing(mode == "amp+ckpt")
             opt = torch.optim.AdamW(model.parameters(), 1e-4)
-            scaler = torch.amp.GradScaler("cuda")
+            scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
             det_loss = DetectionLoss(4)
             imgs = torch.rand(bs, 3, a.imgsz, a.imgsz, device=dev)
             tg = random_targets(bs)
@@ -63,7 +72,7 @@ def main(argv=None):
                 if step == 2:  # the first steps include cuDNN autotuning
                     torch.cuda.synchronize()
                     t0 = time.perf_counter()
-                with torch.autocast("cuda"):
+                with torch.autocast("cuda", enabled=use_amp):
                     l1, _ = det_loss(model(imgs, tasks=("detect",))["det"], tg, a.imgsz)
                     l2, _ = enh_loss(model(x, tasks=("enhance",))["enhanced"], x)
                     loss = l1 + l2
@@ -75,9 +84,9 @@ def main(argv=None):
             sec = (time.perf_counter() - t0) / (a.steps - 2)
             peak = torch.cuda.max_memory_allocated() / 2**30
             hours = sec * (URPC_TRAIN // bs) * a.epochs / 3600
-            print(f"{bs:>5} {peak:>8.2f} {sec:>7.2f} {hours:>16.1f}", flush=True)
+            print(f"{bs:>5} {mode:>9} {peak:>8.2f} {sec:>7.2f} {hours:>16.1f}", flush=True)
         except torch.OutOfMemoryError:
-            print(f"{bs:>5} {'out of memory':>8}", flush=True)
+            print(f"{bs:>5} {mode:>9} {'out of memory':>8}", flush=True)
         finally:
             model = opt = None
             torch.cuda.empty_cache()

@@ -9,13 +9,13 @@ session (newest entries at the bottom of each phase; the **Current status** box 
 
 ---
 
-## Current status (updated 2026-12-04)
+## Current status (updated 2026-12-11)
 
 | Item | State |
 |---|---|
 | Phase 0: foundation | ✅ Done |
 | Phase 1: baselines | ✅ FUnIE-GAN, YOLOv8s (80 epochs), detection scores and T4 benchmark all done (2026-12-03) |
-| Phase 2: UniMamba model | 🟡 model, fast Mamba-2 scan, losses, training/eval scripts and Kaggle notebook 03 built (branch `ml/unimamba`, 2026-12-03); **T4 speed check ✅ (75.5 FPS with NMS, 7.06M params: PER-3 met)**; training ⏳ |
+| Phase 2: UniMamba model | 🟡 model, fast Mamba-2 scan, losses, training/eval scripts and Kaggle notebook 03 built (branch `ml/unimamba`, 2026-12-03); **T4 speed check ✅ (75.5 FPS with NMS, 7.06M params: PER-3 met)**; scope-evaluation comments addressed in code (GradNorm, gradient checkpointing, UIEB oversampling, 2026-12-11); training ⏳ |
 | Phase 3: evaluation | ⏳ after UniMamba training (UniMamba vs. baseline, ablations, failure cases) |
 | Results tables (Phase 1) | Enhancement ✅, detection ✅ and speed/size ✅ filled in below — **Phase 1 results complete** |
 | Web app | **All 7 modules ✅** (M6 History + retention rules done 2026-12-03), mockup theme ✅; placeholder model (`stub-grayworld-0.1`) |
@@ -27,7 +27,8 @@ session (newest entries at the bottom of each phase; the **Current status** box 
 send the results cell. Click through
 Upload → Result (try Before / After) → Compare → Export, and Batch Processing, at http://localhost:3000.
 **Next action (user):** run notebook 03 step 3 (UniMamba training) on Kaggle and send the results cell.
-**Next action (Claude):** Phase 3 evaluation once UniMamba is trained; plug the trained model into the web app.
+**Next action (user):** take `docs/supervisor_brief.md` to the supervisor (5 decisions); run notebook 03 step 3 and step B (fair cascade).
+**Next action (Claude):** Phase 3 evaluation once UniMamba is trained; plug the trained model into the web app; slides for the 30% evaluation.
 
 ---
 
@@ -322,6 +323,32 @@ Checked the model against the SRS text. Two mismatches and one missing ablation 
 - Still open from the SRS: BO-11 / FE-8.3 failure-case analysis (after training); the hybrid backbone (ResNet-18 stem
   + VMamba stages) must be described as such in the SDS. Tests: 33 ML tests.
 
+### Scope-evaluation comments + fair baseline (2026-12-11)
+The scope evaluation asked: (1) is dynamic weighting (GradNorm) or uncertainty loss used so restoration does not
+cannibalise detection features, (2) explicit VRAM strategies (mixed precision, gradient checkpointing), (3) how batching
+handles the disjoint datasets (UIEB vs URPC). What was already there: uncertainty weighting (as an ablation flag), AMP,
+partial-supervision batching. What was added:
+
+| Change | Where | Why |
+|---|---|---|
+| **GradNorm** (Chen et al., 2018), now the default `--weighting gradnorm` (also `fixed`, `uncertainty`) | `losses.GradNorm`, `train_unimamba.py` | balances the two tasks' gradient sizes on the last shared layer (stage5's last SS2D block), scaled by how fast each task is learning; weights updated in closed form every `--gradnorm-every 4` steps (no second-order backward) |
+| **Gradient-conflict measurement** | `losses.task_grad_stats`, log columns `cos_stem`, `cos_stage4`, `cos_stage5` | cosine between detection and enhancement gradients per shared stage every 200 steps: evidence for or against "cannibalising" |
+| **Gradient checkpointing** `--grad-checkpoint` | `MambaStage` / `UniMamba.set_grad_checkpointing` | recomputes only the SS2D blocks (LayerNorm; recomputing BatchNorm would update its running stats twice) |
+| **Gradient accumulation** `--accum N` | `train_unimamba.py` | large effective batch on a small GPU |
+| **Memory table** | `memcheck_unimamba.py` rows `fp32` / `amp` / `amp+ckpt` | VRAM numbers for the report |
+| **UIEB oversampling** `--uieb-repeat 6` (default) | `train_unimamba.py` | EUVP was 94% of the pairs while the test set is UIEB (risk 3); now UIEB is ~27% |
+| **Fair two-stage baseline** | `scripts/train_cascade_yolo.py`, `eval_detection --cascade-weights`, notebook 03 step B | the 42.7% cascade used a YOLO trained on raw images (domain shift). YOLOv8s is now also fine-tuned (40 epochs, same recipe, from our best.pt) on FUnIE-enhanced URPC train and scored as `funie_then_yolo_ft`. Enhanced splits cached in `processed/urpc_funie/<split>/` |
+| Notebook 03 | step 2b (3 memory modes), step 3 (`MEM_FLAGS`), progress shows `w_*` and `cos_*`, ablations `fixed` / `uncertainty` (`shared` = GradNorm), step B | |
+| Supervisor brief | `docs/supervisor_brief.md` | target issues + proposals (committed ≥ 21 dB / ≥ 78.7%, stretch 26 dB / 80%), "why UniMamba", answers to the scope comments, 5 decisions (targets, fair baseline, YOLO teacher for distillation under SI-5, no-Mamba ablation, published comparisons) |
+
+**Checks:** 39 ML tests (new: GradNorm shrinks the task with the larger gradient and favours the slower task, ignores
+AMP overflow; gradient stats give cosine ±1 on known cases and leave `.grad` alone; checkpointing gives identical
+gradients; enhanced splits + YOLO data file + cache). CPU smoke run of real training with GradNorm + checkpointing +
+`--accum 2` + resume: weights moved 1.00 → 0.84 / 1.16 and resumed correctly. **Bug caught by the smoke run:** the loss
+used the GradNorm weight buffer, which `update()` then changed in place before the backward pass (autograd version
+error); `forward()` now uses a snapshot, with a regression test. Not yet run on the T4 (memcheck modes, GradNorm cost
+per step).
+
 **A1: UniMamba v1** (`hydrolens_ml/models/unimamba.py`, **7.86M params**, ~25 GMAC at 640 px):
 - backbone: ResNet-18 stem/layer1/layer2 (ImageNet init) at 1/2, 1/4, 1/8; conv down + 4 SS2D (Mamba-2) at 1/16 (192 ch); conv down + 2 SS2D at 1/32 (384 ch)
 - enhancement: U-Net decoder with skips back to full size, predicts a correction added to the input (zero-init, starts as identity)
@@ -586,6 +613,28 @@ labelled, chart tooltip on keyboard focus, multi-select delete with a skipped it
 **In Docker (PostgreSQL):** stats, selected export, bulk delete, wrong password 403, account deleted, login
 afterwards 401. Screenshots of Dashboard, History with a selection, and Account checked. The test account used for
 the end-to-end checks was deleted with the new endpoint, so no test data is left in the local database.
+
+---
+
+## Documents
+
+### SDS: Chapter 3 "Design and Architecture" (2026-12-04)
+Written in the COMSATS final-report template (Chapter 3 = SDS). Built as a copy of the SRS file, so the cover,
+styles and Chapters 1–2 are unchanged: `Desktop/FYP FINAL DOCXS/HydroLens_SDS_Chapter1-3.docx`. Plagiarism Report
+and References moved to Chapters 4 and 5. The 11 diagrams are also saved as PNGs in `FYP FINAL DOCXS/SDS diagrams/`
+for the SDS presentation.
+
+| Section | Contents |
+|---|---|
+| 3.1 System Architecture Overview | Purpose; conceptual architecture (Fig 3.1); Table 3.1 technologies + security |
+| 3.2 Architecture Style | Layered three-tier client–server (Fig 3.2); justification; interactions; design-patterns table |
+| 3.3 Design Models | Activity: process an image, multi-task training (3.3, 3.4); class: web platform, UniMamba (3.5, 3.6); sequence: one image, batch (3.7, 3.8); image state machine (3.9); UniMamba architecture (3.10) + components, training config, ablation design tables |
+| 3.4 Data Design | ER diagram (3.11); data dictionary for the 5 tables; detection JSON; file storage + retention; datasets/splits; model data structures |
+
+Every diagram is drawn from the current code (models, routers, worker, `unimamba.py`), not from the old draft.
+The backbone is described as a hybrid ResNet-18 stem + VMamba stages. Accuracy results are left for Chapter 5
+(training pending). Diagram and build scripts are in the session scratchpad and are not kept in the repo.
+The file asks Word to update fields on opening, which refreshes the table of contents and the figure/table lists.
 
 ---
 

@@ -8,8 +8,9 @@ import torch
 from PIL import Image, ImageDraw
 
 from hydrolens_ml import det_metrics, paths
-from hydrolens_ml.losses import (DetectionLoss, EnhancementLoss, UncertaintyWeighting, box_iou_pairs, ciou,
-                                 focal_loss, quality_focal_loss, ssim_torch, task_aligned_assign, targets_to_xyxy)
+from hydrolens_ml.losses import (DetectionLoss, EnhancementLoss, GradNorm, UncertaintyWeighting, box_iou_pairs, ciou,
+                                 focal_loss, quality_focal_loss, ssim_torch, task_aligned_assign, targets_to_xyxy,
+                                 task_grad_stats)
 from hydrolens_ml.models.unimamba import UniMamba, flatten_det, make_anchors, postprocess
 
 
@@ -168,3 +169,59 @@ def test_no_skips_ablation_model():
     assert n(plain) < n(full)
     with torch.no_grad():
         assert plain.eval()(torch.rand(1, 3, 64, 64), tasks=("enhance",))["enhanced"].shape == (1, 3, 64, 64)
+
+
+def test_gradnorm_shrinks_the_task_with_the_larger_gradient():
+    gn = GradNorm(2, alpha=1.5, lr=0.05)
+    for _ in range(50):   # same learning progress, but detection's gradient on the shared layer is 4x larger
+        gn.update([1.0, 1.0], [4.0, 1.0])
+    w = gn.weights()
+    assert w[0] < 1.0 < w[1] and abs(sum(w) - 2.0) < 1e-5     # weights move towards balance, sum stays 2
+    before = gn.weights()
+    gn.update([float("inf"), 1.0], [1.0, 1.0])                 # an AMP overflow step is ignored
+    gn.update([1.0, 1.0], [0.0, 1.0])                          # so is a task without gradient
+    assert gn.weights() == before
+    total = gn([torch.tensor(2.0), torch.tensor(3.0)])
+    assert torch.isclose(total, torch.tensor(2.0 * w[0] + 3.0 * w[1]), atol=1e-5)
+    l = torch.tensor([2.0, 3.0], requires_grad=True)
+    total = gn([l[0], l[1]])
+    gn.update([2.0, 3.0], [1.0, 2.0])     # the training loop updates the weights before the backward pass
+    total.backward()                      # must not fail (regression: in-place change of the weights)
+
+
+def test_gradnorm_favours_the_task_that_learns_more_slowly():
+    gn = GradNorm(2, alpha=1.5, lr=0.05)
+    gn.update([1.0, 1.0], [1.0, 1.0])                          # sets L(0)
+    for _ in range(50):   # equal gradients, but detection's loss has halved and enhancement's has not moved
+        gn.update([0.5, 1.0], [1.0, 1.0])
+    w = gn.weights()
+    assert w[1] > w[0]
+
+
+def test_task_grad_stats_cosine_and_grads_untouched():
+    shared = torch.nn.Linear(4, 4)
+    x = torch.randn(8, 4)
+    l1 = shared(x).sum()
+    st = task_grad_stats([l1, 2 * l1], {"lin": list(shared.parameters())})["lin"]
+    assert abs(st["cos"] - 1) < 1e-5 and abs(st["norm_enh"] - 2 * st["norm_det"]) < 1e-4
+    st = task_grad_stats([l1, -l1], {"lin": list(shared.parameters())}, scale=2.0)["lin"]
+    assert abs(st["cos"] + 1) < 1e-5                           # opposite pulls: cosine -1
+    assert all(p.grad is None for p in shared.parameters())    # .grad not touched
+    l1.backward()                                              # the graph is still usable for training
+
+
+def test_gradient_checkpointing_gives_the_same_gradients():
+    torch.manual_seed(0)
+    m = UniMamba(pretrained=False).train()
+    x = torch.rand(2, 3, 64, 64)
+    grads = []
+    for ckpt in (False, True):
+        m.set_grad_checkpointing(ckpt)
+        m.zero_grad()
+        out = m(x)
+        (out["enhanced"].mean() + sum(c.mean() + r.mean() + o.mean() for c, r, o in out["det"])).backward()
+        grads.append([p.grad.clone() for p in m.stage4.parameters()])
+    for a, b in zip(*grads):
+        assert torch.allclose(a, b, atol=1e-5)
+    groups = m.shared_groups()
+    assert set(groups) == {"stem", "stage4", "stage5"} and m.gradnorm_layer()[0] is list(m.stage5[-1].parameters())[0]

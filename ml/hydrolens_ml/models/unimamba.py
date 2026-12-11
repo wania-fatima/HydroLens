@@ -32,6 +32,7 @@ import math
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+import torch.utils.checkpoint
 
 from hydrolens_ml.models.backbone.ss2d import SS2DBlock
 
@@ -81,8 +82,24 @@ class ResNetStem(nn.Module):
 
 
 class MambaStage(nn.Sequential):
+    """Conv down + SS2D blocks. grad_checkpoint=True (training only) stores just each block's input and
+    recomputes the block in the backward pass: the Mamba-2 chunk tensors are the largest activations of the
+    network, so this trades ~20-30% more compute for much less GPU memory. Only the SS2D blocks are
+    checkpointed: they use LayerNorm, so recomputing them changes nothing (a recomputed BatchNorm would
+    update its running statistics twice)."""
+
     def __init__(self, c_in: int, c_out: int, depth: int, mamba: int):
         super().__init__(ConvBNAct(c_in, c_out, 3, 2), *[SS2DBlock(c_out, mamba=mamba) for _ in range(depth)])
+        self.grad_checkpoint = False
+
+    def forward(self, x):
+        x = self[0](x)
+        for block in list(self)[1:]:
+            if self.grad_checkpoint and self.training and torch.is_grad_enabled():
+                x = torch.utils.checkpoint.checkpoint(block, x, use_reentrant=False)
+            else:
+                x = block(x)
+        return x
 
 
 class Up(nn.Module):
@@ -184,6 +201,19 @@ class UniMamba(nn.Module):
         self.decoder = EnhancementDecoder(skips=skips)
         self.neck = PAN(c=neck)
         self.head = DetectHead(nc, neck)
+
+    def set_grad_checkpointing(self, on: bool = True) -> None:
+        """VRAM saving for training (see MambaStage). No effect in eval mode or under no_grad."""
+        self.stage4.grad_checkpoint = self.stage5.grad_checkpoint = on
+
+    def shared_groups(self) -> dict:
+        """The backbone parameters both tasks train, by stage (for gradient-conflict measurements)."""
+        return {"stem": [p for p in self.stem.parameters() if p.requires_grad],
+                "stage4": list(self.stage4.parameters()), "stage5": list(self.stage5.parameters())}
+
+    def gradnorm_layer(self) -> list:
+        """GradNorm's 'last shared layer': the last SS2D block of the deepest stage, which both branches read."""
+        return list(self.stage5[-1].parameters())
 
     def forward(self, x: torch.Tensor, tasks=("enhance", "detect")) -> dict:
         e1, e2, p3 = self.stem(x)

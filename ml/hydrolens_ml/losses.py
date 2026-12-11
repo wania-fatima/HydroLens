@@ -198,3 +198,81 @@ class UncertaintyWeighting(nn.Module):
 
     def forward(self, losses):
         return sum(torch.exp(-s) * l + s for s, l in zip(self.log_vars, losses))
+
+    def weights(self) -> list[float]:
+        return torch.exp(-self.log_vars.detach()).tolist()
+
+
+class GradNorm(nn.Module):
+    """GradNorm task weighting (Chen et al., ICML 2018): keeps either task from taking over the shared backbone.
+
+    Each task i has a weight w_i (sum fixed to the number of tasks). On a shared layer W it compares the size of
+    the weighted gradients G_i = w_i * ||dL_i/dW|| with a target  mean(G) * r_i^alpha, where r_i is how slowly task
+    i is learning (L_i(t) / L_i(0), relative to the mean). A task whose gradient is too large (it would overwrite
+    the shared features) gets a smaller weight; a task that lags behind gets a larger one.
+
+    G_i is linear in w_i, so d|G_i - target_i| / dw_i = sign(G_i - target_i) * ||dL_i/dW||: the weights are updated
+    in closed form from the two plain gradient norms, with no second-order backward pass through the network.
+    The model is trained on  sum_i w_i * L_i  with the weights held fixed (forward()).
+    """
+
+    def __init__(self, n: int = 2, alpha: float = 1.5, lr: float = 0.025):
+        super().__init__()
+        self.alpha, self.lr, self.n = alpha, lr, n
+        self.register_buffer("w", torch.ones(n))
+        self.register_buffer("l0", torch.zeros(n))          # losses at the start (set on the first update)
+        self.register_buffer("adam_m", torch.zeros(n))
+        self.register_buffer("adam_v", torch.zeros(n))
+        self.register_buffer("steps", torch.zeros((), dtype=torch.long))
+
+    def forward(self, losses):
+        w = self.w.clone()   # a snapshot: update() later changes self.w in place before the backward pass
+        return sum(wi * l for wi, l in zip(w, losses))
+
+    def weights(self) -> list[float]:
+        return self.w.tolist()
+
+    @torch.no_grad()
+    def update(self, losses, grad_norms) -> None:
+        """losses: current task losses (floats or 0-d tensors); grad_norms: ||dL_i/dW|| on the shared layer."""
+        loss = torch.as_tensor([float(x) for x in losses], device=self.w.device)
+        g = torch.as_tensor([float(x) for x in grad_norms], device=self.w.device)
+        if not (torch.isfinite(loss).all() and torch.isfinite(g).all()) or (g <= 0).any() or (loss <= 0).any():
+            return                                         # AMP overflow or a task without loss this step
+        if self.steps == 0:
+            self.l0.copy_(loss)
+        ratio = loss / self.l0
+        r = ratio / ratio.mean()                           # > 1: this task is learning more slowly than average
+        G = self.w * g
+        target = G.mean() * r ** self.alpha                # a constant, as in the paper
+        grad_w = torch.sign(G - target) * g
+        self.steps += 1                                    # Adam on the weights (the paper's optimiser)
+        b1, b2, t = 0.9, 0.999, self.steps.item()
+        self.adam_m.mul_(b1).add_(grad_w, alpha=1 - b1)
+        self.adam_v.mul_(b2).addcmul_(grad_w, grad_w, value=1 - b2)
+        step = self.lr * (self.adam_m / (1 - b1 ** t)) / ((self.adam_v / (1 - b2 ** t)).sqrt() + 1e-8)
+        self.w.sub_(step).clamp_(min=0.05)
+        self.w.mul_(self.n / self.w.sum())                 # renormalise: sum of weights = number of tasks
+
+
+def task_grad_stats(losses, groups: dict, scale: float = 1.0) -> dict:
+    """Per-task gradients on shared parameter groups, without touching .grad.
+
+    losses: [L_det, L_enh] still attached to the graph (retain_graph is used, so the training backward works
+    afterwards). groups: name -> list of shared parameters. Returns, per group, the cosine similarity between
+    the two task gradients (negative = the tasks pull the shared weights in opposite directions, i.e. one
+    "cannibalises" the other) and each task's gradient norm. `scale` undoes an AMP loss scale.
+    """
+    params = [p for ps in groups.values() for p in ps]
+    grads = []
+    for l in losses:
+        g = torch.autograd.grad(l, params, retain_graph=True, allow_unused=True)
+        grads.append([torch.zeros_like(p) if gi is None else gi.float() / scale for p, gi in zip(params, g)])
+    out, i = {}, 0
+    for name, ps in groups.items():
+        a = torch.cat([x.flatten() for x in grads[0][i:i + len(ps)]])
+        b = torch.cat([x.flatten() for x in grads[1][i:i + len(ps)]])
+        i += len(ps)
+        na, nb = a.norm(), b.norm()
+        out[name] = {"cos": float((a @ b) / (na * nb + 1e-12)), "norm_det": float(na), "norm_enh": float(nb)}
+    return out

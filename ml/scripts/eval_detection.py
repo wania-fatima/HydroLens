@@ -6,8 +6,11 @@
 Rows in the results table:
   yolo_raw             YOLOv8 on the original underwater images
   funie_then_yolo      cascade: FUnIE-GAN enhances each image first, then the SAME YOLOv8 detects
-                       (the two-stage baseline that UniMamba's single unified model must beat)
-The enhanced copy of the test split is cached in <data>/processed/urpc_test_funie/.
+                       (YOLO never saw enhanced images in training: shows the domain-shift problem)
+  funie_then_yolo_ft   fair cascade: FUnIE-GAN first, then a YOLOv8 fine-tuned on FUnIE-enhanced URPC train
+                       images (--cascade-weights, from scripts.train_cascade_yolo): the strong two-stage baseline
+                       that UniMamba's single unified model must beat
+Enhanced copies of the URPC splits are cached in <data>/processed/urpc_funie/<split>/.
 Writes results.json and results.md (overall + per-class AP).
 """
 import argparse
@@ -43,17 +46,23 @@ def enhance_image(gen: FUnIEGenerator, img: Image.Image, max_side: int, device: 
     return Image.fromarray(y)
 
 
-def build_enhanced_split(funie_ckpt: Path, max_side: int, device: str) -> Path:
-    src = paths.URPC_DIR / "test"
-    dst = paths.PROCESSED_DIR / "urpc_test_funie" / "test"
+ENHANCED_ROOT = paths.PROCESSED_DIR / "urpc_funie"
+
+
+def build_enhanced_split(funie_ckpt: Path, max_side: int, device: str, split: str = "test",
+                         root: Path | None = None) -> Path:
+    """FUnIE-GAN-enhanced copy of one URPC split (images + the same labels); returns the root holding <split>/."""
+    root = root or ENHANCED_ROOT
+    src = paths.URPC_DIR / split
+    dst = root / split
     images = sorted(p for p in (src / "images").iterdir() if p.suffix.lower() in IMG_EXT)
     stamp = json.dumps({"ckpt": str(funie_ckpt.resolve()), "mtime": funie_ckpt.stat().st_mtime,
                         "max_side": max_side})
-    meta = dst.parent / "meta.json"
+    meta = root / f"{split}.meta.json"
     if meta.exists() and meta.read_text() == stamp and len(list((dst / "images").iterdir())) == len(images):
-        print("Using cached enhanced test split:", dst)
-        return dst.parent
-    shutil.rmtree(dst.parent, ignore_errors=True)  # stale cache from another checkpoint/size
+        print(f"Using cached enhanced {split} split:", dst)
+        return root
+    shutil.rmtree(dst, ignore_errors=True)  # stale cache from another checkpoint/size
     gen = FUnIEGenerator()
     gen.load_state_dict(torch.load(funie_ckpt, map_location=device, weights_only=False)["state_dict"])
     gen.to(device).eval()
@@ -64,9 +73,9 @@ def build_enhanced_split(funie_ckpt: Path, max_side: int, device: str) -> Path:
         enhance_image(gen, Image.open(p).convert("RGB"), max_side, device).save(dst / "images" / f"{p.stem}.jpg", quality=95)
         if i % 100 == 0:
             print(f"  enhanced {i}/{len(images)}", flush=True)
-    print(f"Enhanced {len(images)} images in {time.time() - t0:.0f}s")
+    print(f"Enhanced {len(images)} {split} images in {time.time() - t0:.0f}s")
     meta.write_text(stamp)
-    return dst.parent
+    return root
 
 
 def evaluate(weights: Path, root: Path, name: str, out: Path, imgsz: int, batch: int) -> dict:
@@ -86,6 +95,8 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("--weights", type=Path, required=True, help="YOLOv8 best.pt")
     p.add_argument("--funie", type=Path, help="FUnIE-GAN best.pt (adds the cascade row)")
+    p.add_argument("--cascade-weights", type=Path,
+                   help="YOLOv8 fine-tuned on FUnIE-enhanced images (adds the fair cascade row; needs --funie)")
     p.add_argument("--out", type=Path, default=paths.RUNS_DIR / "eval_detection")
     p.add_argument("--imgsz", type=int, default=640)
     p.add_argument("--batch", type=int, default=16)
@@ -97,6 +108,9 @@ def main():
     if a.funie:
         root = build_enhanced_split(a.funie, a.imgsz, device)
         results["funie_then_yolo"] = evaluate(a.weights, root, "funie_then_yolo", a.out, a.imgsz, a.batch)
+        if a.cascade_weights:
+            results["funie_then_yolo_ft"] = evaluate(a.cascade_weights, root, "funie_then_yolo_ft", a.out,
+                                                     a.imgsz, a.batch)
 
     (a.out / "results.json").write_text(json.dumps({"dataset": "URPC2020 test (800 images)", "results": results}, indent=2))
     sp = paths.SPECIES
