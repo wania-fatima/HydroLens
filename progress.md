@@ -15,7 +15,7 @@ session (newest entries at the bottom of each phase; the **Current status** box 
 |---|---|
 | Phase 0: foundation | ✅ Done |
 | Phase 1: baselines | ✅ FUnIE-GAN, YOLOv8s (80 epochs), detection scores and T4 benchmark all done (2026-12-03) |
-| Phase 2: UniMamba model | 🟡 model, fast Mamba-2 scan, losses, training/eval scripts and Kaggle notebook 03 built (branch `ml/unimamba`, 2026-12-03); **T4 speed check ✅ (75.5 FPS with NMS, 7.06M params: PER-3 met)**; scope-evaluation comments addressed in code (GradNorm, gradient checkpointing, UIEB oversampling, 2026-12-11); training ⏳ |
+| Phase 2: UniMamba model | 🟡 model, fast Mamba-2 scan, losses, training/eval scripts and Kaggle notebook 03 built (branch `ml/unimamba`, 2026-12-03); **T4 speed check ✅ (95.0 FPS with NMS, 7.06M params: revised PER-3 ≤8M / ≥80 FPS met)**; scope-evaluation comments addressed in code (GradNorm, gradient checkpointing, UIEB oversampling, 2026-12-11); training ⏳ |
 | Phase 3: evaluation | ⏳ after UniMamba training (UniMamba vs. baseline, ablations, failure cases) |
 | Results tables (Phase 1) | Enhancement ✅, detection ✅ and speed/size ✅ filled in below — **Phase 1 results complete** |
 | Web app | **All 7 modules ✅** (M6 History + retention rules done 2026-12-03), mockup theme ✅; placeholder model (`stub-grayworld-0.1`) |
@@ -720,6 +720,25 @@ Every diagram is drawn from the current code (models, routers, worker, `unimamba
 The backbone is described as a hybrid ResNet-18 stem + VMamba stages. Accuracy results are left for Chapter 5
 (training pending). Diagram and build scripts are in the session scratchpad and are not kept in the repo.
 The file asks Word to update fields on opening, which refreshes the table of contents and the figure/table lists.
+
+### SDS / SRS final copies (2026-12-11)
+`FYP FINAL DOCXS/HydroLens_SDS_Chapter1-3 (final).docx` and `HydroLens_SRS_Chapter1-2 (final).docx`, built from
+the "(revised targets)" copies (originals untouched), plus `... (final) preview.pdf`.
+- **Diagrams:** all 13 (use case, context, Fig 3.1–3.11) redrawn in black and white as editable draw.io files, with
+  stereotypes («entity», «service», …) instead of colours. They are in `FYP FINAL DOCXS/SDS diagrams/black-and-white (draw.io)/`
+  (one `.drawio` per figure, `HydroLens_SDS_all_diagrams.drawio` with every page, and PNGs). Content was brought up to
+  date with the code: 2-direction alternating scan, GradNorm, LR 2e-4, batch 12, UIEB ×6, skipped non-finite steps,
+  10.53 ms / 95.0 FPS, Manage History use case, User–Image "uploads" link.
+- **Text aligned with the code and the revised targets:** BO-7 (accuracy and size, meets speed target), no
+  "faster than two-stage" claims (the compiled two-stage pipeline is 118.6 FPS but 18.15 M parameters), EUVP named,
+  Kaggle / Google Colab, Mamba-2 instead of "VMamba 1.0+", FR6.4–FR6.6, REL-5 and SEC-7 from `docs/data_retention.md`,
+  Chapter 3 text and Tables 3.4–3.6, 12 abbreviations, reference venues (Mamba = COLM 2024, VMamba = NeurIPS 2024)
+  and 6 missing references (FUnIE-GAN, Mamba-2, ResNet, GradNorm, Kendall et al., YOLOv8).
+- **Layout:** every table that fits on one page is kept whole (rows can't split, rows stay together), so it moves to the
+  next page as a block and the following heading comes after it. The two tables longer than a page (abbreviations,
+  Table 2.5) flow with a repeated header row. Table of contents and lists refreshed by Word; stray blank last page removed.
+- **Still for the user:** insert the current Turnitin report (Chapter 4 image), and decide on two references that the
+  text never cites (YOLOv10n power insulators; degradation-aware deep unfolding).
 
 ---
 
