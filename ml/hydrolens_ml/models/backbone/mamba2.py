@@ -131,12 +131,16 @@ class Mamba2(nn.Module):
     def forward(self, u: torch.Tensor) -> torch.Tensor:
         return self.out_proj(self._mix(self.in_proj(u)))
 
-    def forward_cross(self, u: torch.Tensor, h: int, w: int) -> torch.Tensor:
-        """SS2D cross-scan of a (B, h*w, d_model) row-major map: four scan orders, one result.
+    ORDERS = ("row", "col", "row_rev", "col_rev")
 
-        in_proj and out_proj act on each token alone, so they run ONCE on the map (not once per order,
-        4x less work for the two biggest matmuls); only the conv + scan + gated norm see the four
-        orders (rows, columns, both reversed). Equals summing forward() over the four reordered
+    def forward_cross(self, u: torch.Tensor, h: int, w: int, orders=ORDERS) -> torch.Tensor:
+        """SS2D cross-scan of a (B, h*w, d_model) row-major map: several scan orders, one result.
+
+        orders: any of "row", "col" (column-major), "row_rev", "col_rev". The default is VMamba's four;
+        ("row", "row_rev") or ("col", "col_rev") halve the scan work and still see the whole map (a row-major
+        sequence runs through every row, so forward + reversed reaches every token).
+        in_proj and out_proj act on each token alone, so they run ONCE on the map (not once per order);
+        only the conv + scan + gated norm see the orders. Equals summing forward() over the reordered
         sequences, because out_proj is linear without bias (checked in the tests).
         """
         Bsz, L, _ = u.shape
@@ -148,9 +152,18 @@ class Mamba2(nn.Module):
         def from_cols(t):  # column-major -> row-major order
             return t.reshape(Bsz, w, h, -1).transpose(1, 2).reshape(Bsz, L, -1)
 
-        cols = to_cols(proj)
-        y_r, y_c, y_rr, y_cr = self._mix(torch.cat([proj, cols, proj.flip(1), cols.flip(1)], 0)).chunk(4, 0)
-        return self.out_proj(y_r + y_rr.flip(1) + from_cols(y_c + y_cr.flip(1)))
+        cols = to_cols(proj) if any(o.startswith("col") for o in orders) else None
+        seq = {"row": lambda: proj, "col": lambda: cols, "row_rev": lambda: proj.flip(1), "col_rev": lambda: cols.flip(1)}
+        ys = self._mix(torch.cat([seq[o]() for o in orders], 0)).chunk(len(orders), 0)
+        row_sum = col_sum = None
+        for o, y in zip(orders, ys):
+            y = y.flip(1) if o.endswith("_rev") else y
+            if o.startswith("row"):
+                row_sum = y if row_sum is None else row_sum + y
+            else:
+                col_sum = y if col_sum is None else col_sum + y
+        out = row_sum if col_sum is None else from_cols(col_sum) if row_sum is None else row_sum + from_cols(col_sum)
+        return self.out_proj(out)
 
     def _mix(self, proj: torch.Tensor) -> torch.Tensor:
         """Everything between in_proj and out_proj: causal conv, SSD scan, gated RMSNorm."""

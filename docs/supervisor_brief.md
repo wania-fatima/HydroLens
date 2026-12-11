@@ -1,6 +1,6 @@
 # HydroLens: brief for the supervisor (December 2026)
 
-**Purpose:** report where the project stands, raise three target issues found in Phase 1 with a proposed fix for each,
+**Purpose:** report where the project stands, raise four target issues found in Phase 1 with a proposed fix for each,
 answer the scope-evaluation comments, and ask for five decisions (last section).
 
 ---
@@ -17,7 +17,7 @@ answer the scope-evaluation comments, and ask for five decisions (last section).
 
 ---
 
-## 2. Three issues with the SRS targets, and what we propose
+## 2. Four issues with the SRS targets, and what we propose
 
 ### Issue 1: the detection target (78% mAP@0.5) is already met by the baseline
 Our YOLOv8s gets **78.7%** on URPC2020 test. Published papers report plain YOLOv8 at about **78.3%** on URPC2020 and
@@ -43,10 +43,15 @@ UniMamba shares its backbone with detection; the SRS itself (1.3) notes the two 
 
 **Proposal:** committed target = **≥ 21 dB PSNR / ≥ 0.82 SSIM** (about +3 dB over FUnIE-GAN); stretch target = 26 dB.
 
-### Also: speed alone does not separate UniMamba from the baseline
-The two-stage pipeline already runs above 65 FPS on the T4 (74–87 FPS across sessions, without `torch.compile`).
-UniMamba's clear wins are **size** and **one model for two tasks**. We now benchmark every model compiled
-(`benchmark --compile`), so the speed comparison is like for like.
+### Issue 4: UniMamba meets the speed target, but the compiled two-stage pipeline is faster
+With every model compiled (`torch.compile`, same T4, 2026-12-11), UniMamba runs at **79.4 FPS** and the two-stage
+pipeline at **114.3 FPS** (both without NMS). The CNN baselines gain more from compilation than the Mamba blocks do.
+UniMamba still meets PER-3 (75.5 FPS with NMS, more than 65), but it does not beat the baseline on speed, which PER-4
+asks for. Its clear wins are **size** (7.06M vs 18.15M, the baseline breaks the < 12M limit) and **one model for two
+tasks**.
+
+**Proposal:** speed target = PER-3 (> 65 FPS with NMS, met). We are also testing a faster UniMamba variant (fewer scan
+directions per Mamba block) to narrow the gap.
 
 ### Proposed targets at a glance
 
@@ -55,18 +60,19 @@ UniMamba's clear wins are **size** and **one model for two tasks**. We now bench
 | Enhancement, UIEB test | ≥ 21 dB PSNR, ≥ 0.82 SSIM | 26 dB |
 | Detection, URPC2020 test | ≥ 78.7% mAP@0.5 (= YOLOv8s) | ≥ 80% |
 | Size and speed (T4) | < 12M params, > 65 FPS incl. NMS (**met: 7.06M, 75.5 FPS**) | – |
-| Main claim (PER-4) | One model beats the **fair** two-stage baseline on accuracy and size, at similar or better speed | – |
+| Main claim (PER-4) | One model beats the **fair** two-stage baseline on accuracy and size, within the 65 FPS target | match its speed |
 
 ---
 
 ## 3. Why UniMamba
 
-| Model (measured on the same T4, FP16, batch 1, 640 px) | Outputs | Params | FPS |
+| Model (same T4, FP16, batch 1, 640 px, all compiled, 2026-12-11) | Outputs | Params | FPS |
 |---|---|---|---|
-| FUnIE-GAN | enhanced image | 7.02M | 140 |
-| YOLOv8s | detections | 11.13M | 150 |
-| Two-stage: FUnIE-GAN → YOLOv8s (+ NMS) | both | 18.15M | 74–85 |
-| **UniMamba (compiled, + NMS)** | **both** | **7.06M** | **75.5** |
+| FUnIE-GAN | enhanced image | 7.02M | 178 |
+| YOLOv8s (no NMS) | detections | 11.13M | 296 |
+| Two-stage: FUnIE-GAN → YOLOv8s (no NMS) | both | 18.15M | 114 |
+| **UniMamba (no NMS)** | **both** | **7.06M** | **79** |
+| **UniMamba (+ NMS)** | **both** | **7.06M** | **75.5** |
 
 1. **One network, two outputs.** It needs 61% fewer parameters than the two-stage pipeline (7.06M vs 18.15M) and
    is the only model in the comparison that gives both outputs within the SRS limits (< 12M params, > 65 FPS).
@@ -79,8 +85,9 @@ UniMamba's clear wins are **size** and **one model for two tasks**. We now bench
    PyTorch: the Mamba blocks went from 370 ms to 20.5 ms on the T4 (18× faster), so the model runs anywhere PyTorch
    runs, including a CPU web server.
 
-**What we do not claim:** UniMamba is not faster than YOLOv8s alone, which only detects. The claim is about the
-combined task: both outputs from one small, fast model.
+**What we do not claim:** UniMamba is not faster than YOLOv8s alone (which only detects), nor than the compiled
+two-stage pipeline (114 vs 79 FPS). The claim is: both outputs from one model that is 61% smaller, within the SRS
+speed target, with detection that enhancement cannot damage.
 
 ---
 
@@ -131,5 +138,7 @@ cannibalizing species detection features."**
    the deployed system)? This is a common way to gain 1–3 mAP points.
 4. **No-Mamba ablation:** it is not in the SRS. May we add it (the same model with plain convolution blocks instead of
    Mamba)? It is the most direct evidence that Mamba itself helps.
-5. **Published comparisons:** is it acceptable to compare with published URPC2020 / UIEB numbers as a range, noting
+5. **Speed:** is meeting PER-3 (> 65 FPS, met) enough, or must UniMamba also beat the compiled two-stage pipeline
+   on speed (114 FPS)? The second may need a lighter model, which can cost accuracy.
+6. **Published comparisons:** is it acceptable to compare with published URPC2020 / UIEB numbers as a range, noting
    that papers use different splits, while the main comparison stays against baselines we trained ourselves?

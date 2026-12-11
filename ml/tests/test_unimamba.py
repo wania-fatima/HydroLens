@@ -225,3 +225,30 @@ def test_gradient_checkpointing_gives_the_same_gradients():
         assert torch.allclose(a, b, atol=1e-5)
     groups = m.shared_groups()
     assert set(groups) == {"stem", "stage4", "stage5"} and m.gradnorm_layer()[0] is list(m.stage5[-1].parameters())[0]
+
+
+def test_two_order_scan_equals_separate_scans_and_alt2_model():
+    from hydrolens_ml.models.backbone.mamba2 import Mamba2
+    torch.manual_seed(0)
+    m = Mamba2(64, d_state=16, headdim=32).eval()
+    h, w = 5, 7
+    u = torch.randn(2, h * w, 64)
+    cols = lambda t: t.reshape(2, h, w, -1).transpose(1, 2).reshape(2, h * w, -1)          # noqa: E731
+    uncols = lambda t: t.reshape(2, w, h, -1).transpose(1, 2).reshape(2, h * w, -1)        # noqa: E731
+    with torch.no_grad():
+        rows = m.forward_cross(u, h, w, ("row", "row_rev"))
+        assert torch.allclose(rows, m(u) + m(u.flip(1)).flip(1), atol=1e-4)
+        colz = m.forward_cross(u, h, w, ("col", "col_rev"))
+        assert torch.allclose(colz, uncols(m(cols(u)) + m(cols(u).flip(1)).flip(1)), atol=1e-4)
+        assert torch.allclose(m.forward_cross(u, h, w), rows + colz, atol=1e-4)      # four orders = both pairs
+    fast = UniMamba(pretrained=False, scan="alt2").eval()
+    assert [b.orders for b in list(fast.stage4)[1:]] == [("row", "row_rev"), ("col", "col_rev")]
+    n = lambda mod: sum(p.numel() for p in mod.parameters())                              # noqa: E731
+    assert n(fast) == n(UniMamba(pretrained=False))                                       # same weights, less work
+    with torch.no_grad():
+        out = fast(torch.rand(1, 3, 64, 96))
+    assert out["enhanced"].shape == (1, 3, 64, 96) and len(out["det"]) == 3
+    small = UniMamba(pretrained=False, scan="alt2", d_state=32)
+    assert n(small) < n(fast)
+    with pytest.raises(ValueError):
+        UniMamba(pretrained=False, scan="diagonal")

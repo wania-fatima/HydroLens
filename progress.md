@@ -27,7 +27,7 @@ session (newest entries at the bottom of each phase; the **Current status** box 
 send the results cell. Click through
 Upload → Result (try Before / After) → Compare → Export, and Batch Processing, at http://localhost:3000.
 **Next action (user):** run notebook 03 step 3 (UniMamba training) on Kaggle and send the results cell.
-**Next action (user):** take `docs/supervisor_brief.md` to the supervisor (5 decisions); run notebook 03 step 3 and step B (fair cascade).
+**Next action (user):** run notebook 03 step 2c (faster designs) and send the table; then step 3 with the chosen design; take `docs/supervisor_brief.md` to the supervisor.
 **Next action (Claude):** Phase 3 evaluation once UniMamba is trained; plug the trained model into the web app; slides for the 30% evaluation.
 
 ---
@@ -348,6 +348,28 @@ gradients; enhanced splits + YOLO data file + cache). CPU smoke run of real trai
 used the GradNorm weight buffer, which `update()` then changed in place before the backward pass (autograd version
 error); `forward()` now uses a snapshot, with a regression test. Not yet run on the T4 (memcheck modes, GradNorm cost
 per step).
+
+**Kaggle run 2026-12-11 (notebook 03, commit `2809084`):**
+- Memory check (T4, enhancement batch 8 at 256 px): batch 8: fp32 9.76 GB / amp 5.37 / amp+ckpt 2.36 (0.96 / 0.57 / 0.69 s per step);
+  batch 12: fp32 12.78 / **amp 7.15** / amp+ckpt 2.99 GB (1.24 / **0.77** / 0.94 s). AMP saves 44%, AMP + checkpointing 77%, for
+  +22% step time. Batch 16 and 24 reported out of memory in every mode, but that is probably a memcheck bug (after the fp32 OOM the
+  exception keeps the failed run's tensors alive, so later modes fail too); to fix. **Chosen: batch 12, amp, no checkpointing**
+  (11.9 h of steps for 120 epochs + validation, so two sessions).
+- Speed check, everything compiled (FP16, batch 1, 640 px): FUnIE-GAN 5.60 ms (178 FPS), YOLOv8s 3.38 ms (296 FPS),
+  **two-stage 8.75 ms (114.3 FPS)**, **UniMamba 12.59 ms (79.4 FPS), + NMS 13.24 ms (75.5 FPS)**. PER-3 confirmed, but with fair
+  compilation the two-stage pipeline is **~44% faster** than UniMamba (the CNNs gain more from torch.compile / CUDA graphs than the
+  Mamba blocks). Speed is no longer a UniMamba win against the baseline (PER-4); the wins are size (7.06M vs 18.15M) and one model.
+  Supervisor brief corrected (Issue 4 + decision 5). Idea to test: 2 scan directions per SS2D block instead of 4 (alternating
+  rows / columns between blocks) to cut the Mamba cost.
+
+**Faster design candidates (2026-12-11, to pick before training):** `Mamba2.forward_cross(..., orders)` now takes any
+subset of the four scan orders; `UniMamba(scan="alt2")` gives each SS2D block 2 orders, alternating rows (forward + reversed)
+and columns between blocks. Same parameters, half the scan work; every block still sees the whole map (a row-major sequence
+runs through all rows). Also `d_state` (default 64). Train flags `--scan`, `--d-state` (stored in the checkpoint config).
+Benchmark `--variants alt2 alt2_ds32 cross4_ds32 alt2_d12` (compiled rows); notebook 03 **step 2c**, and `DESIGN_FLAGS` in
+step 3 and the ablation cell. CPU (4 threads, 640 px, uncompiled): Mamba stages 303 ms → **178 ms with alt2** (−41%),
+145 ms alt2_ds32, 119 ms alt2_d12; whole model 947 → 789 ms (−17%; on CPU the stem and the full-resolution decoder
+dominate). T4 compiled numbers decide. Test: two-order scans equal separate scans, four orders = rows + columns pairs.
 
 **A1: UniMamba v1** (`hydrolens_ml/models/unimamba.py`, **7.86M params**, ~25 GMAC at 640 px):
 - backbone: ResNet-18 stem/layer1/layer2 (ImageNet init) at 1/2, 1/4, 1/8; conv down + 4 SS2D (Mamba-2) at 1/16 (192 ch); conv down + 2 SS2D at 1/32 (384 ch)

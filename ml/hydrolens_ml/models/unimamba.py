@@ -81,6 +81,22 @@ class ResNetStem(nn.Module):
         return e1, e2, self.s8(e2)
 
 
+SCANS = ("cross4", "alt2")
+
+
+def scan_orders(scan: str, i: int) -> tuple:
+    """Scan orders of block i of a stage.
+    cross4: VMamba's four orders in every block (rows, columns, both reversed).
+    alt2:   two orders per block, alternating: even blocks rows forward + backward, odd blocks columns forward +
+            backward. Half the scan work per block; each block still sees the whole map, and a stage of 2 blocks
+            still uses both axes (as in Vision Mamba / LocalMamba-style designs)."""
+    if scan == "cross4":
+        return ("row", "col", "row_rev", "col_rev")
+    if scan == "alt2":
+        return ("row", "row_rev") if i % 2 == 0 else ("col", "col_rev")
+    raise ValueError(f"scan must be one of {SCANS}, got {scan!r}")
+
+
 class MambaStage(nn.Sequential):
     """Conv down + SS2D blocks. grad_checkpoint=True (training only) stores just each block's input and
     recomputes the block in the backward pass: the Mamba-2 chunk tensors are the largest activations of the
@@ -88,8 +104,11 @@ class MambaStage(nn.Sequential):
     checkpointed: they use LayerNorm, so recomputing them changes nothing (a recomputed BatchNorm would
     update its running statistics twice)."""
 
-    def __init__(self, c_in: int, c_out: int, depth: int, mamba: int):
-        super().__init__(ConvBNAct(c_in, c_out, 3, 2), *[SS2DBlock(c_out, mamba=mamba) for _ in range(depth)])
+    def __init__(self, c_in: int, c_out: int, depth: int, mamba: int, scan: str = "cross4",
+                 d_state: int | None = None):
+        super().__init__(ConvBNAct(c_in, c_out, 3, 2),
+                         *[SS2DBlock(c_out, mamba=mamba, d_state=d_state, orders=scan_orders(scan, i))
+                           for i in range(depth)])
         self.grad_checkpoint = False
 
     def forward(self, x):
@@ -192,12 +211,12 @@ class UniMamba(nn.Module):
     """
 
     def __init__(self, nc: int = 4, pretrained: bool = True, mamba: int = 2, depths=(2, 2), neck: int = 96,
-                 skips: bool = True):
+                 skips: bool = True, scan: str = "cross4", d_state: int | None = None):
         super().__init__()
         self.nc = nc
         self.stem = ResNetStem(pretrained)
-        self.stage4 = MambaStage(128, 192, depths[0], mamba)
-        self.stage5 = MambaStage(192, 384, depths[1], mamba)
+        self.stage4 = MambaStage(128, 192, depths[0], mamba, scan, d_state)
+        self.stage5 = MambaStage(192, 384, depths[1], mamba, scan, d_state)
         self.decoder = EnhancementDecoder(skips=skips)
         self.neck = PAN(c=neck)
         self.head = DetectHead(nc, neck)

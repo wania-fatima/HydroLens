@@ -115,6 +115,15 @@ def nms(pred, conf: float = 0.25, iou: float = 0.6):
     return non_max_suppression(pred, conf_thres=conf, iou_thres=iou)
 
 
+# Candidate faster UniMamba designs (--variants). The default is scan=cross4, d_state=64, depths=(2, 2).
+VARIANTS = {
+    "alt2": {"scan": "alt2"},                                  # 2 scan orders per block instead of 4
+    "alt2_ds32": {"scan": "alt2", "d_state": 32},              # + half the SSM state size
+    "cross4_ds32": {"d_state": 32},                            # only the smaller state
+    "alt2_d12": {"scan": "alt2", "depths": (1, 2)},            # + one block fewer at 1/16 (the longest scan)
+}
+
+
 def run(a: argparse.Namespace) -> dict:
     device = "cuda" if torch.cuda.is_available() and not a.cpu else "cpu"
     gpu = device == "cuda"
@@ -180,6 +189,15 @@ def run(a: argparse.Namespace) -> dict:
         add("unimamba (compiled)", lambda x: umc(x), img, count_params(um), f"torch.compile, no NMS, {note}")
         add("unimamba + NMS (compiled)", lambda x: postprocess(umc(x)["det"]), img, count_params(um),
             f"torch.compile + NMS, {note}")
+        for v in a.variants or []:   # faster UniMamba designs, untrained (speed does not depend on weights)
+            cfg = VARIANTS[v]
+            vm = UniMamba(pretrained=False, **cfg).eval().to(device, dtype)
+            print(f"  compiling UniMamba variant {v} ...", flush=True)
+            vmc = compile_for_inference(vm)
+            desc = ", ".join(f"{k}={val}" for k, val in cfg.items())
+            add(f"unimamba[{v}] (compiled)", lambda x: vmc(x), img, count_params(vm), f"torch.compile, no NMS, {desc}")
+            add(f"unimamba[{v}] + NMS (compiled)", lambda x: postprocess(vmc(x)["det"]), img, count_params(vm),
+                f"torch.compile + NMS, {desc}")
         # the baselines compiled the same way, so the PER-4 speed comparison is like for like
         print("  compiling the baselines ...", flush=True)
         try:
@@ -239,6 +257,8 @@ def main(argv: list[str] | None = None) -> dict:
                    "but NMS time depends on how many boxes a trained model keeps)")
     p.add_argument("--compile", action="store_true", help="also time UniMamba after torch.compile (GPU)")
     p.add_argument("--skip-mamba1", action="store_true", help="leave out the slow old Mamba-1 row")
+    p.add_argument("--variants", nargs="*", choices=sorted(VARIANTS),
+                   help="also time these faster UniMamba designs, compiled (needs --compile and a GPU)")
     a = p.parse_args(argv)
     if a.imgsz % 32:
         p.error("--imgsz must be a multiple of 32")

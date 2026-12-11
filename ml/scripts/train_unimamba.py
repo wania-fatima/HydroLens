@@ -92,6 +92,9 @@ def parse_args(argv=None):
     p.add_argument("--no-skips", action="store_true", help="enhancement decoder without skip connections (ablation c)")
     p.add_argument("--mamba", type=int, default=2, choices=(1, 2))
     p.add_argument("--depths", type=int, nargs=2, default=[2, 2], help="SS2D blocks at 1/16 and 1/32")
+    p.add_argument("--scan", choices=("cross4", "alt2"), default="cross4",
+                   help="scan orders per SS2D block: 4 (VMamba) or 2 alternating rows/columns (faster)")
+    p.add_argument("--d-state", type=int, default=None, help="Mamba-2 state size (default 64)")
     p.add_argument("--no-pretrained", action="store_true", help="random init for the ResNet-18 stem")
     p.add_argument("--no-vgg", action="store_true", help="drop the VGG perceptual loss (faster, ablation)")
     p.add_argument("--workers", type=int, default=2)
@@ -165,7 +168,8 @@ def main(argv=None):
     enh_val_dl = DataLoader(enh_val, 8, num_workers=a.workers)
     iters = len(det_dl)  # one epoch = one pass over URPC train, for every variant (same training length)
 
-    config = {"nc": len(paths.SPECIES), "mamba": a.mamba, "depths": list(a.depths), "skips": not a.no_skips}
+    config = {"nc": len(paths.SPECIES), "mamba": a.mamba, "depths": list(a.depths), "skips": not a.no_skips,
+              "scan": a.scan, "d_state": a.d_state}
     model = UniMamba(**config, pretrained=not a.no_pretrained).to(device)
     model.set_grad_checkpointing(a.grad_checkpoint)
     det_loss, enh_loss = DetectionLoss(model.nc), EnhancementLoss(vgg=not a.no_vgg).to(device)

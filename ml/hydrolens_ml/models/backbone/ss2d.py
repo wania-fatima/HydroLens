@@ -22,8 +22,11 @@ class SS2DBlock(nn.Module):
     """(B, C, H, W) -> (B, C, H, W). mamba = 2 (fast chunked SSD, default) or 1 (original selective scan)."""
 
     def __init__(self, dim: int, mamba: int = 2, d_state: int | None = None, mlp_ratio: float = 2.0,
-                 prefer_fast: bool = True):
+                 prefer_fast: bool = True, orders=Mamba2.ORDERS):
         super().__init__()
+        if mamba != 2 and tuple(orders) != Mamba2.ORDERS:
+            raise ValueError("scan orders other than the four VMamba ones need mamba=2")
+        self.orders = tuple(orders)
         self.norm1, self.norm2 = nn.LayerNorm(dim), nn.LayerNorm(dim)
         self.version = mamba
         if mamba == 2:  # always the portable module: the CUDA Mamba2 has no cross-scan entry point
@@ -40,7 +43,7 @@ class SS2DBlock(nn.Module):
         t = x.permute(0, 2, 3, 1)                                  # B H W C
         rows = t.reshape(b, h * w, c)                              # row-major order
         if self.version == 2:
-            out = rows + self.mamba.forward_cross(self.norm1(rows), h, w)
+            out = rows + self.mamba.forward_cross(self.norm1(rows), h, w, self.orders)
             out = out + self.mlp(self.norm2(out))
             return out.reshape(b, h, w, c).permute(0, 3, 1, 2)
         cols = t.transpose(1, 2).reshape(b, h * w, c)              # column-major order
