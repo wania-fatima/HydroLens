@@ -21,11 +21,11 @@ answer the scope-evaluation comments, and ask for five decisions (last section).
 
 ### Issue 1: the detection target (78% mAP@0.5) is already met by the baseline
 Our YOLOv8s gets **78.7%** on URPC2020 test. Published papers report plain YOLOv8 at about **78.3%** on URPC2020 and
-improved YOLOv8 variants at **79–81%** (citations to be checked before the report). So our baseline is in line with
+improved YOLOv8 variants at **79–84%** (EPBC-YOLOv8 79.0%, YOLOv8-MU 80.9%, ALW-YOLOv8n 82.1%, DLFE-YOLO 84.4%; full list
+with sources in `docs/related_work.md`). So our baseline is in line with
 published work. But a target the baseline already meets cannot show that UniMamba is better.
 
-**Proposal:** committed target = **match YOLOv8s (≥ 78.7%) with fewer than 12M parameters while also enhancing the
-image**; stretch target = **≥ 80%**. (Note: URPC2020 has no official public test split, so published numbers are a
+**Proposal:** see "Revised targets" below. (Note: URPC2020 has no official public test split, so published numbers are a
 range, not an exact comparison.)
 
 ### Issue 2: the first two-stage baseline was unfairly weak
@@ -41,7 +41,22 @@ FUnIE-GAN gets **18.2 dB** on UIEB test (in line with published FUnIE-GAN result
 gets 18.6 dB. The 26 dB models cited in the SRS (DGNet 25.62 dB, MuLA-GAN 25.59 dB) do **enhancement only**, while
 UniMamba shares its backbone with detection; the SRS itself (1.3) notes the two tasks can conflict.
 
-**Proposal:** committed target = **≥ 21 dB PSNR / ≥ 0.82 SSIM** (about +3 dB over FUnIE-GAN); stretch target = 26 dB.
+What the two papers actually do (read 2026-12-11):
+- **DGNet** (arXiv 2312.06999): a very small enhancement network (0.2M / 0.7M parameters) trained on **UIEB only**
+  (800 train / 90 test, the split method not stated), with crops growing from 256 to 400 px, L1 + SSIM losses and a
+  self-updating CLAHE pseudo-label. 25.62 dB / 0.929 is the 0.7M model. Its paper reports 26.3 FPS for 480p images on
+  an RTX 3090 (enhancement only).
+- **MuLA-GAN** (arXiv 2312.15633): a U-Net GAN with spatial and channel attention, 256 × 256 input, trained on 800
+  random UIEB pairs and tested on the remaining 90. Parameters and speed are not given. Its comparison table appears
+  to list FUnIE-GAN at about 21.0 dB on its split (to be verified in the PDF), against our 18.2 dB.
+
+So the gap is **not about model size** (DGNet is ten times smaller than UniMamba). It comes from (a) training on UIEB
+alone, the same distribution as the test set (90% of our pairs are EUVP), (b) a different, unshared test split, and
+(c) a network that does one task. Our plan: a short UIEB-only enhancement fine-tune at the end of training, and a
+FUnIE-GAN retrained the same way, so the baseline comparison stays fair.
+
+Lightweight real-time enhancement models trained on UIEB alone also reach 23–24 dB: DualOadamNet (0.31M params) 23.16 dB,
+PIC-UIE (9.5K params) 24.14 dB. Shallow-UWnet (0.22M) reports 17.3–19.0 dB. **Proposal:** see "Revised targets" below.
 
 ### Issue 4: UniMamba meets the speed target, but the compiled two-stage pipeline is still faster
 With every model compiled (`torch.compile`, same T4), the CNN baselines gained more from compilation than the Mamba
@@ -55,10 +70,25 @@ A smaller Mamba state gave only 2.5% more, so we kept full capacity. UniMamba's 
 **Proposal:** speed target = PER-3 (> 65 FPS with NMS, met with a large margin); report the gap to the two-stage
 pipeline openly.
 
-### Proposed targets at a glance
+### Revised targets (supervisor's rule: new targets must still beat existing solutions)
 
-| Target | Committed | Stretch |
-|---|---|---|
+Every target is defended against a named method (sources in `docs/related_work.md`). Where a published number comes from
+a different split, our own same-split baseline is the binding comparison.
+
+| Target | Old SRS | Committed | Stretch | Beats / matches |
+|---|---|---|---|---|
+| Enhancement, UIEB test (BO-2, PER-1) | ≥ 26 dB, ≥ 0.85 SSIM | **≥ 22 dB PSNR, ≥ 0.85 SSIM** | ≥ 24 dB, ≥ 0.90 | beats FUnIE-GAN (18.2 ours, ~21 published) and Shallow-UWnet (17–19); the stretch matches the lightweight real-time models (23.2–24.1 dB) |
+| Detection, URPC2020 test (BO-3, PER-2) | ≥ 78% mAP@0.5 | **≥ 78.7%** (= YOLOv8s on our split) **and above every two-stage pipeline** | ≥ 80% | matches single-task YOLOv8s at 37% fewer parameters while also enhancing; the stretch matches improved-YOLOv8 and joint methods (79–81%) |
+| Size and speed, T4 (PER-3) | < 12M, > 65 FPS | **≤ 8M params, ≥ 80 FPS incl. NMS, both outputs** (7.06M, 95 FPS measured untrained; NMS time grows with trained weights, hence the margin) | – | the two-stage pipeline needs 18.15M params for the same two outputs |
+| Main claim (PER-4) | beat baseline on all | **one network meets both committed accuracy targets**, beats every two-stage pipeline on detection and size | – | the joint methods in `related_work.md` report detection mAP but do not score their enhanced image on UIEB; UniMamba reports both |
+
+**Honest limits we state up front:**
+- 26 dB is dropped as a target. The 25.6 dB models (DGNet, MuLA-GAN) do enhancement only, on their own UIEB splits;
+  they are cited as the single-task upper reference.
+- The enhancement targets assume the planned UIEB-only fine-tune stage; we will confirm them after that run.
+- Raw speed: the compiled two-stage pipeline (119 FPS) is faster than UniMamba (100 FPS); UniMamba wins on size.
+
+---|---|---|
 | Enhancement, UIEB test | ≥ 21 dB PSNR, ≥ 0.82 SSIM | 26 dB |
 | Detection, URPC2020 test | ≥ 78.7% mAP@0.5 (= YOLOv8s) | ≥ 80% |
 | Size and speed (T4) | < 12M params, > 65 FPS incl. NMS (**met: 7.06M, 95 FPS**) | – |
@@ -132,8 +162,8 @@ cannibalizing species detection features."**
 
 ## 5. Decisions we need from you
 
-1. **Targets:** may we use the committed / stretch targets in Section 2 and update BO-2, BO-3, PER-1 and PER-2 in
-   the SRS?
+1. **Targets:** you said targets may change if they still beat existing solutions. Do the revised targets in Section 2
+   meet that rule? We would update BO-2, BO-3, PER-1, PER-2, PER-3 and PER-4 in the SRS accordingly.
 2. **Baseline:** do you agree that the fine-tuned cascade (Issue 2) is the official two-stage baseline, with the plain
    cascade also reported?
 3. **Knowledge distillation:** SRS SI-5 says Ultralytics YOLO is used only for evaluation, not at runtime. May our

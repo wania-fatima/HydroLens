@@ -409,6 +409,30 @@ transformer detectors use ~1e-4 at batch 16). **Fixes:** default `--lr 2e-4`; a 
 (no backward, counted in the epoch line), training stops after 50 in a row; weights that are not finite at the end of an
 epoch are never saved (last.pt stays at the last good epoch); Mamba-2 clamps the step-size input to ±20 before softplus, so
 an fp16 overflow in in_proj cannot become −inf − (−inf) = NaN in the scan.
+**Version #3 (commit `7ab9069`, all fixes) is training.** Setup took ~15 min on this machine (slow disk: URPC prep 13 min);
+~0.8-1.6 s per step. Epoch 0: val mAP50 0.138, mAP50-95 0.066, PSNR 15.21 dB, SSIM 0.730, fitness 0.381, w 1.00 / 1.00
+(warm-up), grad cos stem +0.044, stage4 −0.000, stage5 +0.013 (no conflict yet), 11.2 min per epoch, so ~55 epochs in this
+session. To watch: PSNR must climb past the raw input's 16.9 dB within the first ~5 epochs.
+
+**Published UIEB models checked (2026-12-11):** DGNet (arXiv 2312.06999): 0.2M / 0.7M params, UIEB-only (T800 / V90),
+crops 256 → 400 px, L1 + SSIM + CLAHE pseudo-label loss, AdamW 1e-3 batch 5; 25.623 dB / 0.929 (0.7M); 26.3 FPS at 480p on
+an RTX 3090 (small model). MuLA-GAN (arXiv 2312.15633): U-Net GAN + spatial/channel attention, 256 px, 800 random UIEB
+pairs for training, the remaining 90 for testing; 25.59 / 0.893; params and FPS not given; its table seems to list FUnIE-GAN
+at ~21.0 dB (to verify). Lesson: the gap to 25.6 dB is training distribution + split + single task, not size. To do after the
+main run: UIEB-only enhancement fine-tune; FUnIE-GAN retrained the same way for a fair baseline. Brief updated (Issue 3).
+
+**Revised targets (2026-12-11).** The supervisor allows changing the targets (they were set before any training) as long as the
+new ones still beat existing solutions. Literature checked and kept in `docs/related_work.md` (UIEB: Shallow-UWnet 17-19 dB,
+DualOadamNet 0.31M 23.16 dB, PIC-UIE 9.5K 24.14 dB, Water-Net 24.36, MuLA-GAN 25.59, DGNet 25.62; URPC2020 mAP@0.5:
+plain YOLOv8 78.3, EPBC 79.0, YOLOv5s 79.5, joint enhancement learning 79.93, YOLOv8-MU 80.9, ALW-YOLOv8n 82.1, DLFE-YOLO
+84.4; joint methods report mAP but not UIEB PSNR). New targets: **BO-2 / PER-1 ≥ 22 dB, ≥ 0.85 SSIM** (stretch 24 dB / 0.90);
+**BO-3 / PER-2 ≥ 78.7% mAP@0.5** (= YOLOv8s on our split) and above every two-stage pipeline (stretch 80%); **BO-4 / PER-3
+≤ 8M params, ≥ 80 FPS incl. NMS** (80 not 90: 95 FPS was measured untrained, NMS grows with trained weights); **PER-4**:
+beat the two-stage baselines (with and without the enhanced-image fine-tune) on params, PSNR/SSIM and mAP, and meet PER-3
+(no longer "faster": the compiled two-stage pipeline is). Revised copies written next to the originals (originals untouched):
+`FYP FINAL DOCXS/HydroLens_SRS_Chapter1-2 (revised targets).docx` and `HydroLens_SDS_Chapter1-3 (revised targets).docx`
+(the 8 target paragraphs; labels keep their bold). Brief: "Revised targets" table. Still to update in the SDS: the
+"Measured size and speed" paragraph (75.5 FPS, 4-direction scan) → alt2 design, 95 FPS.
 
 **A1: UniMamba v1** (`hydrolens_ml/models/unimamba.py`, **7.86M params**, ~25 GMAC at 640 px):
 - backbone: ResNet-18 stem/layer1/layer2 (ImageNet init) at 1/2, 1/4, 1/8; conv down + 4 SS2D (Mamba-2) at 1/16 (192 ch); conv down + 2 SS2D at 1/32 (384 ch)
