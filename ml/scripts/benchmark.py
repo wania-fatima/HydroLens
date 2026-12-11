@@ -30,6 +30,7 @@ Writes results.json and results.md.
 from __future__ import annotations
 
 import argparse
+import gc
 import json
 import platform
 import time
@@ -198,6 +199,10 @@ def run(a: argparse.Namespace) -> dict:
             add(f"unimamba[{v}] (compiled)", lambda x: vmc(x), img, count_params(vm), f"torch.compile, no NMS, {desc}")
             add(f"unimamba[{v}] + NMS (compiled)", lambda x: postprocess(vmc(x)["det"]), img, count_params(vm),
                 f"torch.compile + NMS, {desc}")
+            vm = vmc = None   # free each compiled variant before the next: after ~7 compiles the Kaggle kernel died
+            torch._dynamo.reset()
+            gc.collect()
+            torch.cuda.empty_cache()
         # the baselines compiled the same way, so the PER-4 speed comparison is like for like
         print("  compiling the baselines ...", flush=True)
         try:

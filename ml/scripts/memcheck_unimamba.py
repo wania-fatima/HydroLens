@@ -17,6 +17,7 @@ Gradient accumulation (--accum N) needs the memory of one micro-batch, so it is 
 from __future__ import annotations
 
 import argparse
+import gc
 import time
 
 import torch
@@ -45,22 +46,24 @@ def main(argv=None):
     p.add_argument("--enh-size", type=int, default=256)
     p.add_argument("--epochs", type=int, default=120)
     p.add_argument("--steps", type=int, default=6)
+    p.add_argument("--scan", choices=("cross4", "alt2"), default="alt2", help="UniMamba design (as train --scan)")
     p.add_argument("--modes", nargs="+", default=["fp32", "amp", "amp+ckpt"], choices=("fp32", "amp", "amp+ckpt"))
     a = p.parse_args(argv)
     if not torch.cuda.is_available():
         raise SystemExit("No GPU: this check is for the training GPU (Kaggle T4).")
     dev = "cuda"
     total = torch.cuda.get_device_properties(0).total_memory / 2**30
-    print(f"{torch.cuda.get_device_name(0)}, {total:.1f} GB. Enhancement batch {a.enh_batch} at {a.enh_size} px.")
+    print(f"{torch.cuda.get_device_name(0)}, {total:.1f} GB. UniMamba scan={a.scan}. "
+          f"Enhancement batch {a.enh_batch} at {a.enh_size} px.")
     print(f"{'batch':>5} {'mode':>9} {'peak GB':>8} {'s/step':>7} {'h for ' + str(a.epochs) + ' epochs':>16}")
     enh_loss = EnhancementLoss().to(dev)
     for bs, mode in [(b, m) for b in a.batches for m in a.modes]:
         use_amp = mode != "fp32"
-        model = opt = None
+        model = opt = scaler = det_loss = imgs = tg = x = loss = l1 = l2 = None
         torch.cuda.empty_cache()
         torch.cuda.reset_peak_memory_stats()
         try:
-            model = UniMamba(pretrained=False).to(dev).train()
+            model = UniMamba(pretrained=False, scan=a.scan).to(dev).train()
             model.set_grad_checkpointing(mode == "amp+ckpt")
             opt = torch.optim.AdamW(model.parameters(), 1e-4)
             scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
@@ -86,10 +89,16 @@ def main(argv=None):
             hours = sec * (URPC_TRAIN // bs) * a.epochs / 3600
             print(f"{bs:>5} {mode:>9} {peak:>8.2f} {sec:>7.2f} {hours:>16.1f}", flush=True)
         except torch.OutOfMemoryError:
+            # do not print or keep the exception here: its traceback holds this step's tensors, and while it is
+            # alive their memory cannot be freed, so every later batch size would also run out of memory
+            oom = True
+        else:
+            oom = False
+        model = opt = scaler = det_loss = imgs = tg = x = loss = l1 = l2 = None
+        gc.collect()
+        torch.cuda.empty_cache()
+        if oom:
             print(f"{bs:>5} {mode:>9} {'out of memory':>8}", flush=True)
-        finally:
-            model = opt = None
-            torch.cuda.empty_cache()
     print("Training time excludes the data loading and the validation after each epoch (~1-2 min per epoch).")
 
 

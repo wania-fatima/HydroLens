@@ -370,6 +370,19 @@ Benchmark `--variants alt2 alt2_ds32 cross4_ds32 alt2_d12` (compiled rows); note
 step 3 and the ablation cell. CPU (4 threads, 640 px, uncompiled): Mamba stages 303 ms → **178 ms with alt2** (−41%),
 145 ms alt2_ds32, 119 ms alt2_d12; whole model 947 → 789 ms (−17%; on CPU the stem and the full-resolution decoder
 dominate). T4 compiled numbers decide. Test: two-order scans equal separate scans, four orders = rows + columns pairs.
+**T4 result (Kaggle, 2026-12-11, step 2c, compiled, FP16, batch 1, 640 px, untrained):** unimamba (cross4) 12.21 ms / 81.9 FPS
+(+ NMS 12.77 ms / 78.3); **alt2 10.03 ms / 99.7 FPS (+ NMS 10.53 ms / 95.0)**, −18% at the same 7.06M params; alt2_ds32 9.78 ms
+(+ NMS 97.2 FPS, only 2.5% more for a smaller state); cross4_ds32 12.19 ms (no gain: the state size is not the bottleneck, the
+number of scans is). Uncompiled baselines this session: two-stage 11.58 ms (86.4 FPS); compiled two-stage was 8.75 ms (114 FPS)
+in the earlier session. **Decision: `--scan alt2`** (fastest design that keeps every parameter; ~13% behind the compiled
+two-stage pipeline, 46% above the 65 FPS target). The step 2c kernel then died while compiling alt2_d12 (probably RAM:
+every compiled variant was kept alive); the benchmark now frees each variant (`torch._dynamo.reset()`) before the next.
+**Same-day rerun of step 2 (compiled baselines):** FUnIE-GAN 5.11 ms (195.7 FPS), YOLOv8s 3.30 ms (303.3), **two-stage
+8.43 ms (118.6 FPS)**, UniMamba cross4 12.20 ms (82.0; matches step 2c's 12.21, so the sessions compare). So alt2 (10.03 ms)
+is ~16% below the compiled two-stage pipeline. Memcheck rerun (cross4): batch 12 amp 7.14 GB, 0.86 s/step (13.2 h of
+steps for 120 epochs); batch 16/24 again "out of memory" in every mode: fixed in memcheck (the OOM exception's traceback
+kept the failed step's tensors alive); memcheck now also takes `--scan` (default alt2). Supervisor brief updated (Issue 4,
+table).
 
 **A1: UniMamba v1** (`hydrolens_ml/models/unimamba.py`, **7.86M params**, ~25 GMAC at 640 px):
 - backbone: ResNet-18 stem/layer1/layer2 (ImageNet init) at 1/2, 1/4, 1/8; conv down + 4 SS2D (Mamba-2) at 1/16 (192 ch); conv down + 2 SS2D at 1/32 (384 ch)
