@@ -15,6 +15,20 @@ from hydrolens_ml import paths
 IMG_EXT = {".png", ".jpg", ".jpeg"}
 
 
+def open_rgb(path, size: int) -> Image.Image:
+    """Open an image for a size x size model input. For JPEGs, draft mode lets the decoder produce the image at
+    1/2, 1/4 or 1/8 scale directly (DCT scaling), never smaller than needed for a long side of `size`.
+    URPC images are 1920 x 1080 and every mosaic sample needs four of them: decoding at 960 x 540 instead of full
+    size is several times faster, and the image is resized to `size` afterwards anyway. Boxes are normalised,
+    so they are unaffected. Non-JPEG files are opened normally."""
+    img = Image.open(path)
+    if img.format == "JPEG":
+        w, h = img.size
+        r = size / max(w, h)
+        img.draft("RGB", (max(1, int(w * r)), max(1, int(h * r))))
+    return img.convert("RGB")
+
+
 def letterbox(img: Image.Image, size: int) -> tuple[Image.Image, float, tuple[int, int]]:
     """Resize keeping aspect ratio and pad to size x size. Returns (image, scale, (pad_x, pad_y))."""
     w, h = img.size
@@ -44,7 +58,7 @@ class URPCDetectionDataset(Dataset):
         return np.array(rows, dtype=np.float32).reshape(-1, 5)
 
     def __getitem__(self, i: int):
-        img = Image.open(self.images[i]).convert("RGB")
+        img = open_rgb(self.images[i], self.size)
         labels = self._load_labels(self.images[i])
         w, h = img.size
         if self.train and random.random() < 0.5:
@@ -90,7 +104,7 @@ class MosaicDetectionDataset(Dataset):
 
     def _load(self, i: int):
         """Image resized so its long side is `size`, and its labels as pixel xyxy [cls, x1, y1, x2, y2]."""
-        img = Image.open(self.base.images[i]).convert("RGB")
+        img = open_rgb(self.base.images[i], self.size)
         lab = self.base._load_labels(self.base.images[i])
         w, h = img.size
         r = self.size / max(w, h)

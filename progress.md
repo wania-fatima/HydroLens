@@ -383,6 +383,15 @@ is ~16% below the compiled two-stage pipeline. Memcheck rerun (cross4): batch 12
 steps for 120 epochs); batch 16/24 again "out of memory" in every mode: fixed in memcheck (the OOM exception's traceback
 kept the failed step's tensors alive); memcheck now also takes `--scan` (default alt2). Supervisor brief updated (Issue 4,
 table).
+**Training started (2026-12-11, Kaggle notebook 03 Version #1, Save & Run All):** `--scan alt2 --batch 12`, GradNorm,
+AMP, no checkpointing; log: `params=7.06M weighting=gradnorm det_train=5543 enh_train=15755 (UIEB x6) iters/epoch=461
+epochs=0->120`. Stops itself at 10.5 h; resume by adding this version's Output as input (same DESIGN_FLAGS).
+**Data-loading bottleneck found and fixed (same day):** the log showed ~2.0-2.6 s per step (100 steps in 205-260 s) while
+memcheck measured ~0.8 s of GPU work: 120 epochs would have taken ~32 h, the whole weekly Kaggle quota. Cause: URPC images
+are 1920 x 1080 JPEGs and each mosaic sample decodes four at full size before shrinking them to 640 px; with 2 loader
+workers the GPU waited for data. Fix: `detection.open_rgb` uses JPEG draft mode (decodes directly at 1/2 scale, 960 x 540;
+boxes are normalised, so unaffected), also for validation; `--workers` default now min(4, CPU count). Laptop, one core:
+mosaic sample 266 → 136 ms, validation sample 31 ms. The first run was stopped after ~25 min and restarted with the fix.
 
 **A1: UniMamba v1** (`hydrolens_ml/models/unimamba.py`, **7.86M params**, ~25 GMAC at 640 px):
 - backbone: ResNet-18 stem/layer1/layer2 (ImageNet init) at 1/2, 1/4, 1/8; conv down + 4 SS2D (Mamba-2) at 1/16 (192 ch); conv down + 2 SS2D at 1/32 (384 ch)

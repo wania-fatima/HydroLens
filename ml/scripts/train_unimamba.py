@@ -43,6 +43,7 @@ import argparse
 import copy
 import csv
 import math
+import os
 import time
 from pathlib import Path
 
@@ -97,7 +98,9 @@ def parse_args(argv=None):
     p.add_argument("--d-state", type=int, default=None, help="Mamba-2 state size (default 64)")
     p.add_argument("--no-pretrained", action="store_true", help="random init for the ResNet-18 stem")
     p.add_argument("--no-vgg", action="store_true", help="drop the VGG perceptual loss (faster, ablation)")
-    p.add_argument("--workers", type=int, default=2)
+    p.add_argument("--workers", type=int, default=min(4, os.cpu_count() or 2),
+                   help="detection loader workers (the enhancement loader gets half). Mosaic needs 4 URPC images per "
+                        "sample, so with 2 workers the GPU waited for data (~2 s per step on Kaggle instead of ~0.8)")
     p.add_argument("--limit", type=int, default=0, help="use only N images of each set (smoke test)")
     p.add_argument("--max-hours", type=float, default=None)
     p.add_argument("--no-amp", action="store_true")
