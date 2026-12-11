@@ -1,4 +1,6 @@
 """M4 batches (FR4.1-FR4.6), M7 export (FR7.2, FR7.3) and Guest data retention (SEC-7)."""
+import csv
+import io
 from datetime import datetime, timedelta, timezone
 
 from app import storage, worker
@@ -59,11 +61,51 @@ def test_batch_validation_privacy_and_listing(client):
     assert client.get(f"{API}/batches", headers=other).json() == []
 
 
-def test_guest_limit_applies_to_each_batch_image(client):
+def test_batches_are_for_researchers_only(client):
+    g = guest(client)  # FR4.1: Guests process single images; batches need an account
+    for method, path in (("post", "/batches"), ("get", "/batches"), ("get", "/batches/1"),
+                         ("post", "/batches/1/start"), ("get", "/batches/1/report.csv")):
+        r = getattr(client, method)(f"{API}{path}", headers=g, **({"json": {"name": "x"}} if method == "post" else {}))
+        assert r.status_code == 403 and "account" in r.json()["detail"]
+    with SessionLocal() as db:  # a Guest can never upload into someone's batch either
+        db.add(Batch(id=50, name="theirs", guest_id="someone"))
+        db.commit()
+    assert add(client, g, 50).status_code == 404
+
+
+def test_batch_species_summary_and_csv_report(client, monkeypatch):
+    monkeypatch.setattr(worker, "get_predictor", lambda: FakePredictor())  # echinus 0.9 + starfish 0.7
+    h = researcher(client)
+    b = client.post(f"{API}/batches", headers=h, json={"name": "Reef survey, site B"}).json()
+    assert b["summary"]["detections"] == 0 and b["summary"]["species"]["echinus"] == 0
+    add(client, h, b["id"], name="a.jpg")
+    add(client, h, b["id"], name="=cmd.jpg")  # looks like a spreadsheet formula
+    client.post(f"{API}/batches/{b['id']}/start", headers=h)
+    worker.process_next()
+    worker.process_next()
+
+    s = client.get(f"{API}/batches/{b['id']}", headers=h).json()["summary"]  # FR4.7
+    assert s["images_completed"] == 2 and s["detections"] == 4
+    assert s["species"] == {"holothurian": 0, "echinus": 2, "scallop": 0, "starfish": 2}
+    assert s["images_with_species"]["echinus"] == 2 and abs(s["avg_confidence"] - 0.8) < 1e-6
+
+    r = client.get(f"{API}/batches/{b['id']}/report.csv", headers=h)
+    assert r.status_code == 200 and r.headers["content-type"].startswith("text/csv")
+    assert 'filename="hydrolens_Reef_survey__site_B_species.csv"' in r.headers["content-disposition"]
+    rows = list(csv.reader(io.StringIO(r.text.lstrip("\ufeff"))))
+    head = rows[0]
+    assert head[:7] == ["image_id", "file_name", "batch", "status", "uploaded_at", "processed_at", "detections"]
+    first = dict(zip(head, rows[1]))
+    assert first["file_name"] == "a.jpg" and first["echinus"] == "1" and first["starfish"] == "1"
+    assert dict(zip(head, rows[2]))["file_name"] == "'=cmd.jpg"  # never runs as a formula
+    other = researcher(client, "eve")
+    assert client.get(f"{API}/batches/{b['id']}/report.csv", headers=other).status_code == 404  # SEC-1
+
+
+def test_guest_limit_still_counts_single_uploads(client):
     g = guest(client)
-    b = client.post(f"{API}/batches", headers=g, json={"name": "Guest batch"}).json()
-    codes = [add(client, g, b["id"]).status_code for _ in range(11)]
-    assert codes == [201] * 10 + [429]  # FR3.9: each image counts as one upload
+    codes = [upload(client, g).status_code for _ in range(11)]
+    assert codes == [201] * 10 + [429]  # FR3.9
 
 
 # ---------------------------------------------------------------- M7 export
@@ -97,7 +139,11 @@ def test_guest_data_is_deleted_after_24_hours(client):
     worker.process_next()
     fresh_guest = upload(client, g).json()["id"]
     old_researcher = upload(client, h).json()["id"]
-    b = client.post(f"{API}/batches", headers=g, json={"name": "Old"}).json()
+    with SessionLocal() as db:  # a Guest batch from before batches became Researcher-only
+        guest_id = db.get(Image, old_guest).guest_id
+        db.add(Batch(id=77, name="Old", guest_id=guest_id))
+        db.commit()
+    b = {"id": 77}
     with SessionLocal() as db:
         long_ago = datetime.now(timezone.utc) - timedelta(hours=25)
         for i in (old_guest, old_researcher):

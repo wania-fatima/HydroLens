@@ -203,10 +203,15 @@ export async function downloadFile(path, filename) {
 }
 
 // ---------------------------------------------------------------- Module 1 actions
+// A Guest who registers or signs in sends the Guest token, so the server moves the Guest's results
+// into the account (FR1.7). The answer's claimed_images says how many were kept.
+const guestToken = () => (state.session?.role === "guest" ? state.session.access_token : undefined);
+
 export const auth = {
   register: (email, username, password) =>
-    raw("/auth/register", { body: { email, username, password } }).then(setSession),
-  login: (identifier, password) => raw("/auth/login", { body: { identifier, password } }).then(setSession),
+    raw("/auth/register", { body: { email, username, password }, token: guestToken() }).then(setSession),
+  login: (identifier, password) =>
+    raw("/auth/login", { body: { identifier, password }, token: guestToken() }).then(setSession),
   guest: () => raw("/auth/guest", { body: {} }).then(setSession),
   async logout() {
     const wasResearcher = state.session?.role === "researcher";

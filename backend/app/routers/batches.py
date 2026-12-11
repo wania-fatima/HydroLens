@@ -6,18 +6,22 @@ POST /batches              create a named batch                                 
 POST /batches/{id}/start   queue every uploaded image, in submission order           FR4.4
 GET  /batches/{id}         live progress: counts, percent, queue table               FR4.3, FR4.4
 GET  /batches              the caller's recent batches
+GET  /batches/{id}/report.csv  species survey report, one row per image              FR4.7
 Processing itself is the shared FIFO worker (one image at a time, failures isolated: FR4.5).
+
+Researchers only (FR4.1): batch processing is survey work, so Guests get single-image processing and a
+403 that asks them to register. Each batch carries a species summary (FR4.7).
 """
 from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, selectinload
 
-from app import worker
+from app import reports, worker
 from app.database import get_db
-from app.deps import get_principal
+from app.deps import require_researcher
 from app.models import Batch, Image, ImageStatus
 from app.routers.images import image_out
 from app.schemas.images import ImageOut
@@ -53,6 +57,7 @@ class BatchOut(BaseModel):
     created_at: datetime
     counts: BatchCounts
     percent_complete: int  # finished (completed + failed) / total
+    summary: dict  # species survey summary of the completed images (FR4.7, reports.summary)
     images: list[ImageOut] = []
 
 
@@ -64,7 +69,8 @@ def _owned(db: Session, batch_id: int, p: Principal) -> Batch:
 
 
 def _images(db: Session, b: Batch) -> list[Image]:
-    return list(db.scalars(select(Image).where(Image.batch_id == b.id).order_by(Image.id)))
+    return list(db.scalars(select(Image).where(Image.batch_id == b.id).options(selectinload(Image.result))
+                           .order_by(Image.id)))
 
 
 def batch_out(db: Session, b: Batch, with_images: bool = True) -> BatchOut:
@@ -76,11 +82,11 @@ def batch_out(db: Session, b: Batch, with_images: bool = True) -> BatchOut:
     finished = counts.completed + counts.failed
     pct = round(100 * finished / counts.total) if counts.total else 0
     return BatchOut(id=b.id, name=b.name, created_at=b.created_at, counts=counts, percent_complete=pct,
-                    images=[image_out(db, i) for i in imgs] if with_images else [])
+                    summary=reports.summary(imgs), images=[image_out(db, i) for i in imgs] if with_images else [])
 
 
 @router.post("", response_model=BatchOut, status_code=status.HTTP_201_CREATED)
-def create(body: BatchCreate, p: Principal = Depends(get_principal), db: Session = Depends(get_db)):
+def create(body: BatchCreate, p: Principal = Depends(require_researcher), db: Session = Depends(get_db)):
     b = Batch(name=body.name, user_id=p.user_id, guest_id=p.guest_id)
     db.add(b)
     db.commit()
@@ -88,14 +94,14 @@ def create(body: BatchCreate, p: Principal = Depends(get_principal), db: Session
 
 
 @router.get("", response_model=list[BatchOut])
-def list_batches(p: Principal = Depends(get_principal), db: Session = Depends(get_db)):
+def list_batches(p: Principal = Depends(require_researcher), db: Session = Depends(get_db)):
     cond = Batch.user_id == p.user_id if p.user_id else Batch.guest_id == p.guest_id
     rows = db.scalars(select(Batch).where(cond).order_by(Batch.created_at.desc(), Batch.id.desc()).limit(20))
     return [batch_out(db, b, with_images=False) for b in rows]
 
 
 @router.post("/{batch_id}/start", response_model=BatchOut)
-def start(batch_id: int, p: Principal = Depends(get_principal), db: Session = Depends(get_db)):
+def start(batch_id: int, p: Principal = Depends(require_researcher), db: Session = Depends(get_db)):
     b = _owned(db, batch_id, p)
     waiting = [i for i in _images(db, b) if i.status == ImageStatus.UPLOADED]
     if not waiting and not any(i.status in (ImageStatus.QUEUED, ImageStatus.PROCESSING) for i in _images(db, b)):
@@ -109,5 +115,13 @@ def start(batch_id: int, p: Principal = Depends(get_principal), db: Session = De
 
 
 @router.get("/{batch_id}", response_model=BatchOut)
-def get_batch(batch_id: int, p: Principal = Depends(get_principal), db: Session = Depends(get_db)):
+def get_batch(batch_id: int, p: Principal = Depends(require_researcher), db: Session = Depends(get_db)):
     return batch_out(db, _owned(db, batch_id, p))
+
+
+@router.get("/{batch_id}/report.csv")
+def report_csv(batch_id: int, p: Principal = Depends(require_researcher), db: Session = Depends(get_db)):
+    """One row per image: status, detections per species, confidence, time and model version (FR4.7)."""
+    b = _owned(db, batch_id, p)
+    safe = "".join(c if c.isalnum() else "_" for c in b.name).strip("_")[:60] or f"batch_{b.id}"
+    return reports.csv_response(_images(db, b), f"hydrolens_{safe}_species.csv")

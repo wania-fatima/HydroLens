@@ -16,8 +16,8 @@ session (newest entries at the bottom of each phase; the **Current status** box 
 | Phase 0: foundation | ✅ Done |
 | Phase 1: baselines | 🟡 FUnIE-GAN trained and scored ✅; YOLOv8 paused (Colab GPU quota); **moving to Kaggle** (`02_kaggle_baselines.ipynb`) |
 | Results tables (Phase 1) | Enhancement ✅ filled in below; detection ⏳ after step 4 |
-| Web app | **All 7 modules ✅** (M6 History + retention rules done 2026-12-03), mockup theme ✅; placeholder model (`stub-grayworld-0.1`) |
-| Tests / CI | 64 backend + 40 frontend + 15 ML tests; **GitHub Actions CI passing** ✅ |
+| Web app | **All 7 modules ✅** (M6 History + retention rules done 2026-12-03); Guest vs Researcher features (batch Researcher-only, keep guest results, species CSV reports) ✅ 2026-12-11, mockup theme ✅; placeholder model (`stub-grayworld-0.1`) |
+| Tests / CI | 69 backend + 41 frontend + 15 ML tests; **GitHub Actions CI passing** ✅ |
 | Speed/size benchmark | `scripts/benchmark.py` ✅ (branch `ml/benchmark-script`); CPU run done, **T4 run (notebook step 5) pending** |
 | Committee question (history retention) | Answered in `docs/data_retention.md` ✅; Guest 24-hour deletion implemented ✅ |
 
@@ -464,6 +464,28 @@ labelled, chart tooltip on keyboard focus, multi-select delete with a skipped it
 **In Docker (PostgreSQL):** stats, selected export, bulk delete, wrong password 403, account deleted, login
 afterwards 401. Screenshots of Dashboard, History with a selection, and Account checked. The test account used for
 the end-to-end checks was deleted with the new endpoint, so no test data is left in the local database.
+
+### Guest vs Researcher: making an account worth having (approved by the user, 2026-12-11)
+Before this, a Guest could do almost everything, so there was little reason to register. Three changes,
+built before the SDS presentation (branch `web/researcher-features`):
+1. **Batch processing is Researcher-only (FR4.1).** The batches router uses `require_researcher`; Guests get
+   403 and the Batch page shows what an account adds. Guests keep single-image processing (10 per hour).
+2. **Guest results are kept on sign-up or sign-in (FR1.7).** The frontend sends the Guest token with
+   `/auth/register` and `/auth/login`; `claim_guest_data` moves that Guest's images and batches to the account
+   (`guest_id` cleared, so the 24-hour Guest clean-up skips them). Only a valid Guest token claims, only its own
+   images, and a failed sign-in moves nothing. The result page tells Guests "Keep this result"; after sign-up the
+   History page says how many results were saved.
+3. **Species survey reports (FR4.7, FR6.7).** `app/reports.py`: each batch now returns a `summary` (detections
+   per species, images showing each species, average confidence), shown as a card on the batch page;
+   `GET /batches/{id}/report.csv` and `GET /history/report.csv` give one row per image with the count of each
+   species (UTF-8 with BOM for Excel; cells that start like a formula are written as text).
+
+Tests: 5 new backend tests (Guest 403 on batches, batch summary + CSV, history CSV, claim on register, claim on
+login incl. forged/Researcher tokens) and 1 frontend test (Guest token sent on register). Checked in the
+browser against a local API: guest upload → banner → register → result appears in History; batch species card.
+SRS/SDS final copies updated to match: Table 2.1, use case diagram (Submit Batch and Download Species Report
+on the Researcher side, Register/Login keep guest results), FR1.7, FR4.1, FR4.7, FR6.7, FE-1.6, FE-4.4,
+FE-7.4, Fig 3.5 (Reports service) and Fig 3.8 (CSV download).
 
 ---
 

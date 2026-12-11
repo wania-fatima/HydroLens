@@ -1,10 +1,14 @@
 // Mockup M4: Batch Processing Manager (FR4.1-FR4.6).
 //   /batch      name a batch, add images, Start Batch (files are uploaded one by one, then queued)
-//   /batch/:id  live progress: summary cards, progress bar, queue table, View Results
+//   /batch/:id  live progress: summary cards, progress bar, queue table, View Results, species report
+// Researchers only (FR4.1): Guests see what an account adds instead.
 import { AlertTriangle, CloudUpload, Layers, Loader2, Play, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
 import { api, uploadImage } from "../api.js";
+import GuestUpsell from "../components/GuestUpsell.jsx";
+import SpeciesSummary from "../components/SpeciesSummary.jsx";
+import { useSession } from "../session.js";
 import { MAX_MB, validateFile } from "./UploadPage.jsx";
 
 const STATUS_LABEL = {
@@ -62,10 +66,6 @@ function NewBatch() {
         } catch (e) {
           setRow(i, { status: "failed" });
           setRejected((cur) => [...cur, { name: files[i].file.name, reason: e.message }]);
-          if (e.status === 429) { // Guest limit: the rest would be refused too
-            files.slice(i + 1).forEach((f) => setRejected((cur) => [...cur, { name: f.file.name, reason: "Guest limit reached for this hour." }]));
-            break;
-          }
         }
       }
       if (!uploaded) throw new Error("None of the images could be uploaded, so the batch was not started.");
@@ -220,11 +220,25 @@ function BatchProgress({ id }) {
           </tbody>
         </table>
       </div>
+      <SpeciesSummary summary={batch.summary} total={c.total} csvPath={`/api/v1/batches/${batch.id}/report.csv`}
+        csvName={`hydrolens_${batch.name.replace(/[^A-Za-z0-9]+/g, "_")}_species.csv`} />
     </>
   );
 }
 
 export default function BatchPage() {
   const { id } = useParams();
+  const session = useSession();
+  if (session?.role === "guest") {
+    return (
+      <>
+        <h1>Batch Processing</h1>
+        <GuestUpsell title="Batch processing needs a free account">
+          Guests can process single images on the Upload page. A Researcher account lets you name a batch of survey
+          images, process them all in one go and download a species count report.
+        </GuestUpsell>
+      </>
+    );
+  }
   return id ? <BatchProgress id={id} /> : <NewBatch />;
 }

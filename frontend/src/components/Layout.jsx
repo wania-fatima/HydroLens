@@ -1,5 +1,6 @@
 // Shared sidebar on every screen after sign-in (UI-2): Dashboard, Upload, Batch Processing,
-// History, then Support and the user card with Logout (FR1.4). History is locked for Guests (FR1.5).
+// History, then Support and the user card with Logout (FR1.4). Batch Processing and History are locked
+// for Guests (FR1.5, FR4.1).
 import { FileUp, History, LayoutDashboard, Layers, LifeBuoy, Lock, LogOut } from "lucide-react";
 import { NavLink, Outlet, useNavigate } from "react-router-dom";
 import { auth } from "../api.js";
@@ -9,7 +10,7 @@ import Logo from "./Logo.jsx";
 const NAV = [
   { to: "/", label: "Dashboard", icon: LayoutDashboard, end: true },
   { to: "/upload", label: "Upload", icon: FileUp },
-  { to: "/batch", label: "Batch Processing", icon: Layers },
+  { to: "/batch", label: "Batch Processing", icon: Layers, researcherOnly: true },
   { to: "/history", label: "History", icon: History, researcherOnly: true },
 ];
 

@@ -35,6 +35,22 @@ describe("session storage rules", () => {
   });
 });
 
+describe("keeping guest results (FR1.7)", () => {
+  it("sends the guest token when a guest registers, and none for a fresh sign-up", async () => {
+    global.fetch = vi.fn().mockResolvedValue(json(200, { access_token: "G1", role: "guest", user: null }));
+    await api.auth.guest();
+    global.fetch = vi.fn().mockResolvedValue(json(201, { ...RESEARCHER, claimed_images: 2 }));
+    const s = await api.auth.register("a@x.org", "alice", "ocean1234");
+    expect(global.fetch.mock.calls[0][1].headers.Authorization).toBe("Bearer G1");
+    expect(s.claimed_images).toBe(2);
+    expect(sessionStorage.getItem("hydrolens.guest")).toBeNull(); // the guest session is over
+
+    global.fetch = vi.fn().mockResolvedValue(json(200, RESEARCHER));
+    await api.auth.login("alice", "ocean1234"); // signed in as a Researcher: nothing to claim
+    expect(global.fetch.mock.calls[0][1].headers.Authorization).toBeUndefined();
+  });
+});
+
 describe("silent renewal (FR1.6)", () => {
   it("renews once on 401 and retries with the new token", async () => {
     global.fetch = vi.fn()

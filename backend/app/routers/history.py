@@ -7,6 +7,7 @@ DELETE /history/{id}         delete one item and all of its files               
 GET    /history/export       the whole history as a ZIP (JSON + images); ?ids=1,2 for some   FR6.5
 POST   /history/delete       delete several items at once {"ids": [...]}                  FR6.5
 GET    /history/stats        totals, detections per species, images per day (Dashboard)
+GET    /history/report.csv   species survey report of the whole history, one row per image   FR6.7
 Opening an item (FR6.3) uses the existing result endpoints: GET /images/{id} and its files.
 
 Researchers only: Guests have no history (FR1.5) and get 403. Each user sees only their own items;
@@ -27,7 +28,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session, selectinload
 from starlette.background import BackgroundTask
 
-from app import storage, worker
+from app import reports, storage, worker
 from app.config import get_settings
 from app.database import get_db
 from app.deps import require_researcher
@@ -207,6 +208,18 @@ def delete_item(image_id: int, p: Principal = Depends(require_researcher), db: S
     db.commit()
     worker.log.info("History: user_id=%s deleted image_id=%s", p.user_id, image_id)  # REL-4
     return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@router.get("/report.csv")
+def report_csv(p: Principal = Depends(require_researcher), db: Session = Depends(get_db)):
+    """The whole history as a species survey table (FR6.7), oldest first, for Excel or R."""
+    imgs = db.scalars(select(Image).where(Image.user_id == p.user_id, Image.status.in_(IN_HISTORY))
+                      .options(selectinload(Image.result), selectinload(Image.batch))
+                      .order_by(Image.created_at, Image.id)).all()
+    if not imgs:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, detail="There is nothing in your history to report yet.")
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d")
+    return reports.csv_response(list(imgs), f"hydrolens_species_report_{stamp}.csv")
 
 
 @router.get("/export", response_class=FileResponse)
