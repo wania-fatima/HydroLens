@@ -72,7 +72,8 @@ def parse_args(argv=None):
     p.add_argument("--enh-batch", type=int, default=8, help="enhancement pairs per step")
     p.add_argument("--imgsz", type=int, default=640)
     p.add_argument("--enh-size", type=int, default=256)
-    p.add_argument("--lr", type=float, default=1e-3)
+    p.add_argument("--lr", type=float, default=2e-4,
+                   help="AdamW peak LR. 1e-3 diverged (NaN) on Kaggle at batch 12 during the warm-up (2026-12-11)")
     p.add_argument("--wd", type=float, default=0.05)
     p.add_argument("--warmup-iters", type=int, default=1000)
     p.add_argument("--close-mosaic", type=int, default=10, help="last N epochs without mosaic")
@@ -228,7 +229,7 @@ def main(argv=None):
         for epoch in range(start, a.epochs):
             mosaic_ds.mosaic = epoch < a.epochs - a.close_mosaic
             model.train()
-            t0, sums, n = time.time(), torch.zeros(7), 0
+            t0, sums, n, skipped, bad_run = time.time(), torch.zeros(7), 0, 0, 0
             cos_sum, cos_n = {k: 0.0 for k in shared}, 0
             det_it = iter(det_dl) if do_det else None
             opt.zero_grad(set_to_none=True)
@@ -248,6 +249,16 @@ def main(argv=None):
                         l_enh, e = enh_loss(model(x.to(device, non_blocking=True), tasks=("enhance",))["enhanced"],
                                             y.to(device, non_blocking=True))
                     loss = uw([l_det, l_enh]) if uw else gn([l_det, l_enh]) if gn else a.w_det * l_det + a.w_enh * l_enh
+                if not torch.isfinite(loss):
+                    # an overflow in this batch: skip it rather than let NaN reach the weights or the GradNorm weights
+                    skipped += 1
+                    bad_run += 1
+                    opt.zero_grad(set_to_none=True)
+                    if bad_run >= 50:
+                        raise SystemExit(f"Training diverged: {bad_run} non-finite losses in a row at epoch {epoch}, "
+                                         f"iter {i}. last.pt is from the last good epoch; rerun with a lower --lr.")
+                    continue
+                bad_run = 0
                 both = do_det and do_enh
                 if gn and both and i % a.gradnorm_every == 0:   # per-task gradient norms on the last shared layer -> new task weights
                     st = task_grad_stats([scaler.scale(l_det), scaler.scale(l_enh)], {"w": gn_layer},
@@ -297,6 +308,9 @@ def main(argv=None):
                           round(fitness, 4), round(mins, 2)])
             fh.flush()
 
+            if not all(torch.isfinite(p).all() for p in model.parameters()):
+                raise SystemExit(f"Non-finite weights after epoch {epoch}: not saved (last.pt is from the last good "
+                                 "epoch). Rerun with a lower --lr.")
             ckpt = {"config": config, "tasks": a.tasks, "epoch": epoch, "metrics": v, "fitness": fitness}
             if fitness > best:
                 best = fitness
@@ -309,7 +323,7 @@ def main(argv=None):
             print(f"epoch {epoch}: loss {m[6]:.3f} | val mAP50 {v['map50']:.3f} mAP50-95 {v['map50_95']:.3f} "
                   f"| PSNR {v['psnr']:.2f} SSIM {v['ssim']:.3f} | fitness {fitness:.3f} (best {best:.3f}) "
                   f"| w_det {w[0]:.2f} w_enh {w[1]:.2f} | grad cos " + " ".join(f"{k} {c}" for k, c in zip(shared, cos))
-                  + f" | {mins:.1f} min", flush=True)
+                  + (f" | skipped {skipped} non-finite steps" if skipped else "") + f" | {mins:.1f} min", flush=True)
             if a.max_hours and time.time() - t_start > a.max_hours * 3600 and epoch + 1 < a.epochs:
                 print(f"Stopping after {a.max_hours} h. Run the same command again to resume from last.pt.")
                 return

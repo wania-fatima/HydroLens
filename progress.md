@@ -402,6 +402,13 @@ about. **Fix:** weights stay at 1 during the LR warm-up (1,000 steps); L(0) = me
 bounded to 0.5-1.5 (`--gradnorm-min`). Tests: warm-up holds the weights and averages the losses, a lasting imbalance stops at
 the bound. Run stopped at epoch 1 and restarted with the fix. (Report: this is a good failure case to describe in the
 multi-task section.)
+**NaN divergence (Version #2, old code, which had kept running):** at epoch 1, iter ~800-860 every detection loss became
+NaN, then from epoch 2 also the enhancement L1 (the weights themselves had blown up); val mAP 0. It happened while the LR
+warm-up approached its peak of 1e-3 (step 1,000). AdamW 1e-3 is a large-batch setting (VMamba uses it with batch 1024;
+transformer detectors use ~1e-4 at batch 16). **Fixes:** default `--lr 2e-4`; a step whose loss is not finite is skipped
+(no backward, counted in the epoch line), training stops after 50 in a row; weights that are not finite at the end of an
+epoch are never saved (last.pt stays at the last good epoch); Mamba-2 clamps the step-size input to ±20 before softplus, so
+an fp16 overflow in in_proj cannot become −inf − (−inf) = NaN in the scan.
 
 **A1: UniMamba v1** (`hydrolens_ml/models/unimamba.py`, **7.86M params**, ~25 GMAC at 640 px):
 - backbone: ResNet-18 stem/layer1/layer2 (ImageNet init) at 1/2, 1/4, 1/8; conv down + 4 SS2D (Mamba-2) at 1/16 (192 ch); conv down + 2 SS2D at 1/32 (384 ch)

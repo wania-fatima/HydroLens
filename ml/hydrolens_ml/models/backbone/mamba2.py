@@ -173,7 +173,9 @@ class Mamba2(nn.Module):
         x, b, c = xbc.split([self.d_inner, self.d_state, self.d_state], -1)
 
         # the scan runs in fp32 (exp of sums of decays), the projections stay in the autocast dtype
-        dt = F.softplus(dt.float() + self.dt_bias.float())                          # (B, L, H)
+        # clamp: an fp16 overflow in in_proj gives dt = inf, then log_a = -inf and the scan's differences of decays
+        # become -inf - (-inf) = NaN; softplus(20) ~ 20 is already a far longer step than training ever uses
+        dt = F.softplus((dt.float() + self.dt_bias.float()).clamp(-20.0, 20.0))    # (B, L, H)
         log_a = -torch.exp(self.A_log.float()) * dt
         xh = x.float().reshape(Bsz, L, self.nheads, self.headdim)
         y = ssd_scan(xh * dt.unsqueeze(-1), log_a, b.float(), c.float(), self.chunk_size)
