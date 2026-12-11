@@ -265,3 +265,34 @@ def test_gradnorm_waits_for_warmup_and_never_switches_a_task_off():
     w = gn.weights()
     assert abs(w[0] - 0.5) < 1e-4 and abs(w[1] - 1.5) < 1e-4   # pushed to the bound, not to ~0
     assert torch.allclose(gn.l0, torch.tensor([2.0, 0.1]))     # reference = the warm-up average
+
+
+def test_ss2d_runs_in_fp32_while_training_under_autocast():
+    """FP16/BF16 overflow in the Mamba projections stopped a run at epoch 7: training runs the block in FP32."""
+    from hydrolens_ml.models.backbone.ss2d import SS2DBlock
+    seen = []
+    blk = SS2DBlock(32, orders=("row", "row_rev"))
+    blk.mamba.in_proj.register_forward_hook(lambda m, i, o: seen.append(o.dtype))
+    x = torch.randn(1, 32, 4, 4)
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        blk.train()
+        y = blk(x)
+        assert seen[-1] == torch.float32 and y.dtype == x.dtype and torch.isfinite(y).all()
+        blk.eval()
+        blk(x)
+        assert seen[-1] == torch.bfloat16  # inference keeps the fast autocast dtype
+
+
+def test_batchnorm_statistics_are_restored_after_a_bad_batch():
+    """A non-finite batch writes NaN into BatchNorm running stats during the forward pass; the trainer must
+    put them back, and the end-of-epoch check must see broken buffers, not only broken weights."""
+    from scripts.train_unimamba import all_finite, model_finite, norm_buffers
+    net = torch.nn.Sequential(torch.nn.Conv2d(3, 4, 3), torch.nn.BatchNorm2d(4)).train()
+    bufs = norm_buffers(net)
+    assert len(bufs) == 2 and model_finite(net)
+    saved = [b.clone() for b in bufs]
+    net(torch.full((2, 3, 8, 8), float("inf")))
+    assert not all_finite(bufs) and not model_finite(net)
+    for b, s in zip(bufs, saved):
+        b.copy_(s)
+    assert all_finite(bufs) and model_finite(net)

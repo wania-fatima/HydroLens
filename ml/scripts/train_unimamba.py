@@ -133,6 +133,25 @@ class ModelEMA:
                 v.mul_(d).add_(msd[k].detach(), alpha=1 - d)
 
 
+def norm_buffers(model) -> list[torch.Tensor]:
+    """BatchNorm running statistics. They change in the FORWARD pass, so a batch that is skipped because its
+    loss is not finite has already written inf/NaN into them (eval mode then gives garbage: detection mAP
+    fell to 0 at epoch 6 while training loss looked normal). They are saved before each batch and put back
+    when the batch is skipped."""
+    return [b for m in model.modules() if isinstance(m, torch.nn.modules.batchnorm._BatchNorm)
+            for b in (m.running_mean, m.running_var) if b is not None]
+
+
+def all_finite(tensors) -> bool:
+    """One GPU sync for many tensors."""
+    tensors = [t for t in tensors if t.dtype.is_floating_point]
+    return bool(torch.stack([t.detach().float().abs().amax() for t in tensors]).isfinite().all()) if tensors else True
+
+
+def model_finite(model) -> bool:
+    return all_finite(list(model.parameters()) + list(model.buffers()))
+
+
 def param_groups(model, wd: float):
     """No weight decay on norms, biases and the 1-D Mamba parameters (A_log, D, dt_bias, scales)."""
     decay, no_decay = [], []
@@ -196,7 +215,7 @@ def main(argv=None):
 
     scaler = torch.amp.GradScaler("cuda", enabled=amp)
     ema = ModelEMA(model)
-    start, best = 0, -1.0
+    start, best, prev_map50 = 0, -1.0, 0.0
     last = a.out / "last.pt"
     if last.exists():
         ck = torch.load(last, map_location=device, weights_only=False)
@@ -207,6 +226,7 @@ def main(argv=None):
         if gn and ck.get("gn"):
             gn.load_state_dict(ck["gn"])
         ema.updates, start, best = ck["ema_updates"], ck["epoch"] + 1, ck["best_fitness"]
+        prev_map50 = ck.get("metrics", {}).get("map50", 0.0)
         print(f"Resumed from epoch {ck['epoch']} (best fitness {best:.4f})")
     if start >= a.epochs:
         print(f"Already trained for {a.epochs} epochs. Nothing to do.")
@@ -220,6 +240,7 @@ def main(argv=None):
     fixed_x = torch.stack([enh_val[i][0] for i in range(min(4, len(enh_val)))])
     fixed_y = torch.stack([enh_val[i][1] for i in range(min(4, len(enh_val)))])
     zero = torch.zeros((), device=device)
+    bn_bufs = norm_buffers(model)
     t_start = time.time()
     log_new = not (a.out / "log.csv").exists()
     with open(a.out / "log.csv", "a", newline="") as fh:
@@ -237,6 +258,7 @@ def main(argv=None):
                 it = epoch * iters + i
                 for g in opt.param_groups:
                     g["lr"] = lr_at(it)
+                bn_saved = [b.clone() for b in bn_bufs]
                 with torch.autocast(device, enabled=amp):
                     l_det, d = zero, {"box": zero, "cls": zero, "obj": zero}
                     l_enh, e = zero, {"l1": zero, "ssim": zero, "vgg": zero}
@@ -249,8 +271,11 @@ def main(argv=None):
                         l_enh, e = enh_loss(model(x.to(device, non_blocking=True), tasks=("enhance",))["enhanced"],
                                             y.to(device, non_blocking=True))
                     loss = uw([l_det, l_enh]) if uw else gn([l_det, l_enh]) if gn else a.w_det * l_det + a.w_enh * l_enh
-                if not torch.isfinite(loss):
-                    # an overflow in this batch: skip it rather than let NaN reach the weights or the GradNorm weights
+                if not (torch.isfinite(loss) and all_finite(bn_bufs)):
+                    # an overflow in this batch: skip it rather than let NaN reach the weights, the GradNorm weights
+                    # or the BatchNorm statistics (restored to their values before this batch)
+                    for b, s in zip(bn_bufs, bn_saved):
+                        b.copy_(s)
                     skipped += 1
                     bad_run += 1
                     opt.zero_grad(set_to_none=True)
@@ -308,9 +333,13 @@ def main(argv=None):
                           round(fitness, 4), round(mins, 2)])
             fh.flush()
 
-            if not all(torch.isfinite(p).all() for p in model.parameters()):
-                raise SystemExit(f"Non-finite weights after epoch {epoch}: not saved (last.pt is from the last good "
-                                 "epoch). Rerun with a lower --lr.")
+            if not (model_finite(model) and model_finite(ema.ema)):
+                raise SystemExit(f"Non-finite weights or BatchNorm statistics after epoch {epoch}: not saved (last.pt "
+                                 "is from the last good epoch). Rerun with a lower --lr.")
+            if do_det and prev_map50 >= 0.05 and v["map50"] == 0.0:
+                raise SystemExit(f"Detection mAP fell to 0 at epoch {epoch} (it was learning before): the model is "
+                                 "broken, so this epoch is not saved. last.pt is from the last good epoch.")
+            prev_map50 = v["map50"]
             ckpt = {"config": config, "tasks": a.tasks, "epoch": epoch, "metrics": v, "fitness": fitness}
             if fitness > best:
                 best = fitness

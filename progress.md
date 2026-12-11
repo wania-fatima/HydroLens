@@ -27,7 +27,7 @@ session (newest entries at the bottom of each phase; the **Current status** box 
 send the results cell. Click through
 Upload → Result (try Before / After) → Compare → Export, and Batch Processing, at http://localhost:3000.
 **Next action (user):** run notebook 03 step 3 (UniMamba training) on Kaggle and send the results cell.
-**Next action (user):** run notebook 03 step 2c (faster designs) and send the table; then step 3 with the chosen design; take `docs/supervisor_brief.md` to the supervisor.
+**Next action (user):** rerun notebook 03 step 3 from scratch (run 3 stopped at epoch 7, fixed 2026-12-11); take `docs/supervisor_brief.md` to the supervisor.
 **Next action (Claude):** Phase 3 evaluation once UniMamba is trained; plug the trained model into the web app; slides for the 30% evaluation.
 
 ---
@@ -698,6 +698,21 @@ labelled, chart tooltip on keyboard focus, multi-select delete with a skipped it
 **In Docker (PostgreSQL):** stats, selected export, bulk delete, wrong password 403, account deleted, login
 afterwards 401. Screenshots of Dashboard, History with a selection, and Account checked. The test account used for
 the end-to-end checks was deleted with the new endpoint, so no test data is left in the local database.
+
+### Training run 3 stopped at epoch 7: BatchNorm statistics + FP16 overflow (2026-12-11)
+Kaggle run (batch 12, LR 2e-4, GradNorm, alt2): mAP@0.5 rose 0.14 → 0.28 by epoch 4, PSNR 17.7 dB at epoch 3
+(best fitness 0.518). At epoch 6 the training loss was normal but validation detection mAP was **0** while PSNR was
+still 15.7, and at epoch 7 every batch overflowed (50 in a row, run stopped). Cause: the detection neck/head use
+BatchNorm, whose running statistics change in the forward pass. Skipping a bad batch protected the weights but not
+those statistics, so eval-mode detection broke (the enhancement decoder has no BatchNorm, so it kept working), and
+the end-of-epoch check looked only at weights, so the broken epoch 6 was saved as last.pt. Fixes:
+- BatchNorm statistics are saved before each batch and restored when the batch is skipped; a batch is also skipped
+  if the statistics became non-finite.
+- The end-of-epoch check covers weights **and buffers** of the model and the EMA model; an epoch whose detection
+  mAP drops to 0 after it had been learning (≥ 0.05) is not saved.
+- SS2D blocks run in FP32 while training (the classic Mamba FP16 overflow; T4 has no bfloat16). Inference stays FP16.
+Tests: 2 new (FP32 SS2D under autocast, BatchNorm restore); CPU smoke run OK. **Rerun from scratch** (the epoch-6
+last.pt is damaged): do not add the failed version's output as input.
 
 ---
 

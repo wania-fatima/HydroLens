@@ -8,6 +8,11 @@ weights), the outputs are put back in place and summed, then an MLP follows. Bot
 With Mamba-2 the per-token projections run once on the map and only the scan sees the four orders
 (`Mamba2.forward_cross`); with Mamba-1 (kept for the benchmark's "before" row) the whole layer runs on
 the four sequences.
+
+Precision: while training, the block runs in FP32 even inside an FP16 autocast region. In FP16 the Mamba
+projections and the residual stream can overflow (65504 max) once the weights grow, which gives inf, then NaN
+in the scan; on a T4 (no bfloat16) this stopped a run at epoch 7. The two Mamba stages work at 1/16 and 1/32
+resolution, so FP32 costs little. Inference keeps the autocast dtype (the measured FP16 speed).
 """
 from __future__ import annotations
 
@@ -38,7 +43,15 @@ class SS2DBlock(nn.Module):
         hidden = int(dim * mlp_ratio)
         self.mlp = nn.Sequential(nn.Linear(dim, hidden), nn.GELU(), nn.Linear(hidden, dim))
 
+    fp32_train = True  # see the module docstring
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self.training and self.fp32_train and torch.is_autocast_enabled(x.device.type):
+            with torch.autocast(x.device.type, enabled=False):
+                return self._forward(x.float()).to(x.dtype)
+        return self._forward(x)
+
+    def _forward(self, x: torch.Tensor) -> torch.Tensor:
         b, c, h, w = x.shape
         t = x.permute(0, 2, 3, 1)                                  # B H W C
         rows = t.reshape(b, h * w, c)                              # row-major order
