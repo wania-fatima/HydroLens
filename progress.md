@@ -392,6 +392,16 @@ are 1920 x 1080 JPEGs and each mosaic sample decodes four at full size before sh
 workers the GPU waited for data. Fix: `detection.open_rgb` uses JPEG draft mode (decodes directly at 1/2 scale, 960 x 540;
 boxes are normalised, so unaffected), also for validation; `--workers` default now min(4, CPU count). Laptop, one core:
 mosaic sample 266 → 136 ms, validation sample 31 ms. The first run was stopped after ~25 min and restarted with the fix.
+**Restarted run (commit `4c320a3`): speed fixed** (100 steps in 65-87 s, ~0.7 s per step; epoch incl. validation 6.5 min, so
+120 epochs ≈ 13 h, two sessions). **But epoch 0 showed a GradNorm problem:** `w_det 0.34 w_enh 1.66` after one epoch and still
+falling; PSNR 13.94 dB (below the 16.9 dB of the raw input); val mAP50 0.131; grad cos stem −0.068, stage4 −0.047, stage5
+−0.001 (mild conflict). Cause: GradNorm's "training rate" compares each loss with its value at step 0, but the enhancement
+decoder starts as the identity, so its first loss is already low and any early rise looked like "enhancement is lagging":
+GradNorm kept moving weight from detection to enhancement, i.e. towards exactly the cannibalisation the evaluators asked
+about. **Fix:** weights stay at 1 during the LR warm-up (1,000 steps); L(0) = mean loss at the end of the warm-up; each weight
+bounded to 0.5-1.5 (`--gradnorm-min`). Tests: warm-up holds the weights and averages the losses, a lasting imbalance stops at
+the bound. Run stopped at epoch 1 and restarted with the fix. (Report: this is a good failure case to describe in the
+multi-task section.)
 
 **A1: UniMamba v1** (`hydrolens_ml/models/unimamba.py`, **7.86M params**, ~25 GMAC at 640 px):
 - backbone: ResNet-18 stem/layer1/layer2 (ImageNet init) at 1/2, 1/4, 1/8; conv down + 4 SS2D (Mamba-2) at 1/16 (192 ch); conv down + 2 SS2D at 1/32 (384 ch)

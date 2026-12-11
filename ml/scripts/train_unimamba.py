@@ -82,6 +82,7 @@ def parse_args(argv=None):
                    help="multi-task loss weighting (ablation b)")
     p.add_argument("--uncertainty", action="store_true", help="same as --weighting uncertainty (older notebooks)")
     p.add_argument("--gradnorm-alpha", type=float, default=1.5, help="GradNorm restoring force (paper: 0.12-3)")
+    p.add_argument("--gradnorm-min", type=float, default=0.5, help="lowest GradNorm task weight (0.5-1.5 for two tasks)")
     p.add_argument("--gradnorm-every", type=int, default=4,
                    help="update the GradNorm weights every N steps (each update costs two partial backward passes)")
     p.add_argument("--conflict-every", type=int, default=200, help="measure task-gradient cosine every N steps (0 = off)")
@@ -177,7 +178,9 @@ def main(argv=None):
     model.set_grad_checkpointing(a.grad_checkpoint)
     det_loss, enh_loss = DetectionLoss(model.nc), EnhancementLoss(vgg=not a.no_vgg).to(device)
     uw = UncertaintyWeighting(2).to(device) if a.weighting == "uncertainty" else None
-    gn = GradNorm(2, alpha=a.gradnorm_alpha).to(device) if a.weighting == "gradnorm" else None
+    gn = (GradNorm(2, alpha=a.gradnorm_alpha, w_min=a.gradnorm_min,
+                   start=a.warmup_iters // a.gradnorm_every).to(device)   # weights fixed at 1 during the LR warm-up
+          if a.weighting == "gradnorm" else None)
     gn_layer, shared = model.gradnorm_layer(), model.shared_groups()
     groups = param_groups(model, a.wd) + ([{"params": uw.parameters(), "weight_decay": 0.0}] if uw else [])
     opt = torch.optim.AdamW(groups, lr=a.lr, betas=(0.9, 0.999))

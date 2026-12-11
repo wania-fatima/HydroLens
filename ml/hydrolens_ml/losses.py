@@ -214,16 +214,27 @@ class GradNorm(nn.Module):
     G_i is linear in w_i, so d|G_i - target_i| / dw_i = sign(G_i - target_i) * ||dL_i/dW||: the weights are updated
     in closed form from the two plain gradient norms, with no second-order backward pass through the network.
     The model is trained on  sum_i w_i * L_i  with the weights held fixed (forward()).
+
+    Two safeguards for this network (both found on the first Kaggle run, 2026-12-11, where w_det fell to 0.34 in one
+    epoch and kept falling):
+      * start: the enhancement decoder starts as the identity (output = input), so its loss at step 0 is already low
+        and any early rise looked like "enhancement is learning slowly". The weights stay at 1 for the first `start`
+        updates (the LR warm-up), and L_i(0) is the running mean of the losses at that point, not one noisy first step.
+      * bounds: each weight stays in [w_min, n - (n - 1) * w_min] (0.5-1.5 for two tasks), so GradNorm can rebalance
+        the tasks but never switch one of them almost off.
     """
 
-    def __init__(self, n: int = 2, alpha: float = 1.5, lr: float = 0.025):
+    def __init__(self, n: int = 2, alpha: float = 1.5, lr: float = 0.025, start: int = 0, w_min: float = 0.5):
         super().__init__()
-        self.alpha, self.lr, self.n = alpha, lr, n
+        self.alpha, self.lr, self.n, self.start = alpha, lr, n, start
+        self.w_min, self.w_max = w_min, n - (n - 1) * w_min
         self.register_buffer("w", torch.ones(n))
-        self.register_buffer("l0", torch.zeros(n))          # losses at the start (set on the first update)
+        self.register_buffer("l0", torch.zeros(n))          # reference losses (set when the weighting starts)
+        self.register_buffer("loss_avg", torch.zeros(n))    # running mean of the losses (for l0)
         self.register_buffer("adam_m", torch.zeros(n))
         self.register_buffer("adam_v", torch.zeros(n))
-        self.register_buffer("steps", torch.zeros((), dtype=torch.long))
+        self.register_buffer("steps", torch.zeros((), dtype=torch.long))   # weight updates made
+        self.register_buffer("seen", torch.zeros((), dtype=torch.long))    # calls to update()
 
     def forward(self, losses):
         w = self.w.clone()   # a snapshot: update() later changes self.w in place before the backward pass
@@ -232,6 +243,11 @@ class GradNorm(nn.Module):
     def weights(self) -> list[float]:
         return self.w.tolist()
 
+    def _bound(self) -> None:
+        for _ in range(5):   # clamp and renormalise until both hold (exact for two tasks after one round)
+            self.w.clamp_(self.w_min, self.w_max)
+            self.w.mul_(self.n / self.w.sum())
+
     @torch.no_grad()
     def update(self, losses, grad_norms) -> None:
         """losses: current task losses (floats or 0-d tensors); grad_norms: ||dL_i/dW|| on the shared layer."""
@@ -239,7 +255,14 @@ class GradNorm(nn.Module):
         g = torch.as_tensor([float(x) for x in grad_norms], device=self.w.device)
         if not (torch.isfinite(loss).all() and torch.isfinite(g).all()) or (g <= 0).any() or (loss <= 0).any():
             return                                         # AMP overflow or a task without loss this step
-        if self.steps == 0:
+        self.seen += 1
+        k = min(int(self.seen), 50)                        # running mean over the last ~50 updates
+        self.loss_avg.mul_(1 - 1 / k).add_(loss / k)
+        if self.seen <= self.start:                        # warm-up: weights stay at 1
+            if self.seen == self.start:
+                self.l0.copy_(self.loss_avg)               # reference = mean loss at the end of the warm-up
+            return
+        if self.steps == 0 and self.start == 0:
             self.l0.copy_(loss)
         ratio = loss / self.l0
         r = ratio / ratio.mean()                           # > 1: this task is learning more slowly than average
@@ -251,8 +274,8 @@ class GradNorm(nn.Module):
         self.adam_m.mul_(b1).add_(grad_w, alpha=1 - b1)
         self.adam_v.mul_(b2).addcmul_(grad_w, grad_w, value=1 - b2)
         step = self.lr * (self.adam_m / (1 - b1 ** t)) / ((self.adam_v / (1 - b2 ** t)).sqrt() + 1e-8)
-        self.w.sub_(step).clamp_(min=0.05)
-        self.w.mul_(self.n / self.w.sum())                 # renormalise: sum of weights = number of tasks
+        self.w.sub_(step)
+        self._bound()                                      # sum of weights = number of tasks, each within bounds
 
 
 def task_grad_stats(losses, groups: dict, scale: float = 1.0) -> dict:

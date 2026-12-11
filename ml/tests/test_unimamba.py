@@ -177,6 +177,7 @@ def test_gradnorm_shrinks_the_task_with_the_larger_gradient():
         gn.update([1.0, 1.0], [4.0, 1.0])
     w = gn.weights()
     assert w[0] < 1.0 < w[1] and abs(sum(w) - 2.0) < 1e-5     # weights move towards balance, sum stays 2
+    assert 0.5 - 1e-6 <= min(w) and max(w) <= 1.5 + 1e-6      # but never beyond the bounds
     before = gn.weights()
     gn.update([float("inf"), 1.0], [1.0, 1.0])                 # an AMP overflow step is ignored
     gn.update([1.0, 1.0], [0.0, 1.0])                          # so is a task without gradient
@@ -252,3 +253,15 @@ def test_two_order_scan_equals_separate_scans_and_alt2_model():
     assert n(small) < n(fast)
     with pytest.raises(ValueError):
         UniMamba(pretrained=False, scan="diagonal")
+
+
+def test_gradnorm_waits_for_warmup_and_never_switches_a_task_off():
+    gn = GradNorm(2, alpha=1.5, lr=0.05, start=10)
+    for _ in range(10):                                        # warm-up: weights stay 1, losses are averaged
+        gn.update([2.0, 0.1], [9.0, 1.0])
+    assert gn.weights() == [1.0, 1.0] and torch.allclose(gn.loss_avg, torch.tensor([2.0, 0.1]))
+    for _ in range(500):                                       # a huge, lasting imbalance
+        gn.update([2.0, 0.3], [9.0, 1.0])
+    w = gn.weights()
+    assert abs(w[0] - 0.5) < 1e-4 and abs(w[1] - 1.5) < 1e-4   # pushed to the bound, not to ~0
+    assert torch.allclose(gn.l0, torch.tensor([2.0, 0.1]))     # reference = the warm-up average
