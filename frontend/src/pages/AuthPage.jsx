@@ -79,8 +79,7 @@ function SignInCard({ onDone }) {
     setBusy(true);
     setError("");
     try {
-      await auth.login(identifier.trim(), password);
-      onDone();
+      onDone(await auth.login(identifier.trim(), password));
     } catch (err) {
       setError(err.message);
     } finally {
@@ -110,7 +109,7 @@ function SignInCard({ onDone }) {
       <ErrorMsg>{error}</ErrorMsg>
       <button className="btn btn-primary" disabled={busy}>{busy ? "Signing in…" : "Sign In"}</button>
       <button type="button" className="btn btn-outline" onClick={guest}>Continue as Guest</button>
-      <p className="fine">Guests can process up to 10 images per hour. No history is saved.</p>
+      <p className="fine">Guests can process single images, up to 10 per hour. Results are deleted after 24 hours.</p>
     </form>
   );
 }
@@ -130,8 +129,7 @@ function RegisterCard({ onDone }) {
     if (Object.keys(e).length) return;
     setBusy(true);
     try {
-      await auth.register(form.email.trim(), form.username.trim(), form.password);
-      onDone();
+      onDone(await auth.register(form.email.trim(), form.username.trim(), form.password));
     } catch (err) {
       setServerError(err.message);
     } finally {
@@ -153,7 +151,8 @@ function RegisterCard({ onDone }) {
       <StrengthMeter password={form.password} />
       <ErrorMsg>{serverError}</ErrorMsg>
       <button className="btn btn-primary" disabled={busy}>{busy ? "Creating account…" : "Create Account"}</button>
-      <p className="fine">Researchers get unlimited uploads and a saved processing history.</p>
+      <p className="fine">Researchers get unlimited uploads, batch processing, species reports and a saved history.
+        Results from a guest session are kept.</p>
     </form>
   );
 }
@@ -161,7 +160,13 @@ function RegisterCard({ onDone }) {
 export default function AuthPage() {
   const navigate = useNavigate();
   const location = useLocation();
-  const done = () => navigate(location.state?.from || "/", { replace: true });
+  const done = (s) => {
+    const kept = s?.claimed_images || 0;
+    if (kept) { // FR1.7: the guest results are now in the history
+      const notice = `${kept} result${kept === 1 ? "" : "s"} from your guest session ${kept === 1 ? "was" : "were"} saved to your history.`;
+      navigate("/history", { replace: true, state: { notice } });
+    } else navigate(location.state?.from || "/", { replace: true });
+  };
 
   return (
     <main className="auth-page">

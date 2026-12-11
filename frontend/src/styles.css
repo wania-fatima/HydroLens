@@ -435,3 +435,17 @@ a { color: var(--accent); }
 .danger-zone .field { max-width: 340px; }
 .check { display: flex; align-items: center; gap: 10px; margin: 0 0 16px; color: #cbd5e1; cursor: pointer; }
 .check input { width: 16px; height: 16px; accent-color: var(--err); }
+
+/* Researcher features: species report (FR4.7), guest upsell and "keep this result" (FR1.7) */
+.species-summary { margin-top: 18px; }
+.species-bars { list-style: none; padding: 0; margin: 12px 0 0; display: grid; gap: 10px; }
+.species-bars li { display: grid; grid-template-columns: 10px 110px 1fr 40px 90px; align-items: center; gap: 10px; }
+.species-bars .species-name { text-transform: capitalize; }
+.species-bars .bar { height: 8px; background: var(--card-2); border-radius: 999px; overflow: hidden; }
+.species-bars .bar span { display: block; height: 100%; border-radius: 999px; }
+.species-bars b { text-align: right; }
+.upsell { max-width: 640px; }
+.upsell h2 { display: flex; align-items: center; gap: 8px; }
+.upsell-list { margin: 0 0 12px; padding-left: 20px; display: grid; gap: 4px; }
+.keep-result { align-items: center; }
+.keep-result .btn { flex: none; }

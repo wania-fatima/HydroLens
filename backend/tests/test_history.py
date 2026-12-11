@@ -323,3 +323,20 @@ def test_delete_account_rules(client):
     for _ in range(5):  # wrong guesses lock it like the login does
         client.request("DELETE", f"{API}/auth/me", headers=h, json={"password": "nope12345"})
     assert client.request("DELETE", f"{API}/auth/me", headers=h, json={"password": "ocean1234"}).status_code == 429
+
+
+def test_history_species_report_csv(client, monkeypatch):
+    from app import worker
+    from tests.test_images import API, FakePredictor, guest, researcher, upload
+    monkeypatch.setattr(worker, "get_predictor", lambda: FakePredictor())
+    h = researcher(client)
+    assert client.get(f"{API}/history/report.csv", headers=h).status_code == 404  # nothing yet
+    for _ in range(2):
+        i = upload(client, h).json()["id"]
+        client.post(f"{API}/images/{i}/process", headers=h)
+        worker.process_next()
+    upload(client, h)  # never processed: not history, not in the report
+    r = client.get(f"{API}/history/report.csv", headers=h)  # FR6.7
+    lines = r.text.lstrip("\ufeff").strip().splitlines()
+    assert r.status_code == 200 and len(lines) == 3 and "holothurian,echinus,scallop,starfish" in lines[0]
+    assert client.get(f"{API}/history/report.csv", headers=guest(client)).status_code == 403

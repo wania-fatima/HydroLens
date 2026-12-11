@@ -59,3 +59,4 @@ class SessionOut(BaseModel):
     expires_in: int  # access token lifetime, seconds
     role: str
     user: UserOut | None = None  # None for Guests
+    claimed_images: int = 0  # Guest images moved into the account at register / sign-in (FR1.7)

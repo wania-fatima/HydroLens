@@ -1,12 +1,17 @@
 """Module 1: User Session Management (Mockup M1, FR1.1-FR1.6).
 
-POST /auth/register   create a Researcher account and sign in          FR1.1
-POST /auth/login      sign in with email or username + password        FR1.2
+POST /auth/register   create a Researcher account and sign in          FR1.1, FR1.7
+POST /auth/login      sign in with email or username + password        FR1.2, FR1.7
 POST /auth/guest      continue as Guest (no account)                   FR1.3
 POST /auth/refresh    new access token from the refresh cookie         FR1.6
 POST /auth/logout     revoke the refresh token on the server           FR1.4
 GET  /auth/me         who am I (role decides which features show)      FR1.5
 DELETE /auth/me       delete the account and ALL of its data            FR6.5 (docs/data_retention.md)
+
+Keeping Guest results (FR1.7): when a Guest registers or signs in from the same tab, the frontend sends
+the Guest's access token as the Bearer header. Its images and batches are moved into the account, so
+they join the history instead of being deleted after 24 hours. Only a valid Guest token can claim, and
+only that Guest's own images.
 
 Token handling:
   access token   returned in the JSON body; the frontend keeps it in memory only
@@ -17,6 +22,7 @@ Token handling:
 from datetime import datetime, timezone
 
 from fastapi import APIRouter, Cookie, Depends, HTTPException, Request, Response, status
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from fastapi.responses import JSONResponse
 from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
@@ -31,7 +37,7 @@ from app.deps import require_researcher
 from app.models import Batch, Image, ImageStatus, RefreshToken, Role, User
 from app.ratelimit import FailureLimiter
 from app.schemas.auth import LoginRequest, RegisterRequest, SessionOut, UserOut
-from app.security import (DUMMY_HASH, REFRESH, Principal, TokenError, create_access_token,
+from app.security import (ACCESS, DUMMY_HASH, REFRESH, Principal, TokenError, create_access_token,
                           create_guest_token, create_refresh_token, decode_token, hash_password,
                           verify_password)
 
@@ -71,14 +77,38 @@ def _clear_refresh_cookie(response: Response) -> None:
                            samesite="strict")
 
 
-def _issue_session(db: Session, user: User, response: Response) -> SessionOut:
+_optional_bearer = HTTPBearer(auto_error=False)
+
+
+def claim_guest_data(db: Session, user: User, creds: HTTPAuthorizationCredentials | None) -> int:
+    """Move the calling Guest's images and batches into `user` (FR1.7). Returns the number of images.
+    Anything that is not a valid Guest token (none, expired, a Researcher token) claims nothing."""
+    if creds is None:
+        return 0
+    try:
+        sub = decode_token(creds.credentials, ACCESS).get("sub", "")
+    except TokenError:
+        return 0
+    if not sub.startswith("guest:"):
+        return 0
+    guest_id = sub.removeprefix("guest:")
+    n = db.query(Image).filter(Image.guest_id == guest_id, Image.user_id.is_(None)).update(
+        {Image.user_id: user.id, Image.guest_id: None}, synchronize_session=False)
+    db.query(Batch).filter(Batch.guest_id == guest_id, Batch.user_id.is_(None)).update(
+        {Batch.user_id: user.id, Batch.guest_id: None}, synchronize_session=False)
+    if n:
+        worker.log.info("Guest images claimed: %d image(s) moved to user_id=%s", n, user.id)  # REL-4
+    return n
+
+
+def _issue_session(db: Session, user: User, response: Response, claimed: int = 0) -> SessionOut:
     refresh, jti, exp = create_refresh_token(user.id)
     db.add(RefreshToken(user_id=user.id, jti=jti, expires_at=exp))
     db.commit()
     _set_refresh_cookie(response, refresh)
     return SessionOut(access_token=create_access_token(user.id, user.role),
                       expires_in=settings.access_token_minutes * 60, role=user.role,
-                      user=UserOut.model_validate(user))
+                      user=UserOut.model_validate(user), claimed_images=claimed)
 
 
 def _too_many(seconds: int) -> HTTPException:
@@ -92,7 +122,8 @@ def _too_many(seconds: int) -> HTTPException:
 
 
 @router.post("/register", response_model=SessionOut, status_code=status.HTTP_201_CREATED)
-def register(body: RegisterRequest, response: Response, db: Session = Depends(get_db)):
+def register(body: RegisterRequest, response: Response, db: Session = Depends(get_db),
+             guest: HTTPAuthorizationCredentials | None = Depends(_optional_bearer)):
     if db.scalar(select(User.id).where(User.email == body.email)):
         raise HTTPException(status.HTTP_409_CONFLICT,
                             detail="An account with this email already exists. Please sign in instead.")
@@ -102,12 +133,15 @@ def register(body: RegisterRequest, response: Response, db: Session = Depends(ge
     user = User(email=body.email, username=body.username, password_hash=hash_password(body.password),
                 role=Role.RESEARCHER)
     db.add(user)
+    db.flush()
+    claimed = claim_guest_data(db, user, guest)
     db.commit()
-    return _issue_session(db, user, response)
+    return _issue_session(db, user, response, claimed)
 
 
 @router.post("/login", response_model=SessionOut)
-def login(body: LoginRequest, request: Request, response: Response, db: Session = Depends(get_db)):
+def login(body: LoginRequest, request: Request, response: Response, db: Session = Depends(get_db),
+          guest: HTTPAuthorizationCredentials | None = Depends(_optional_bearer)):
     ident = body.identifier.strip().lower()
     acct_key, ip_key = f"acct:{ident}", f"ip:{client_ip(request)}"
     wait = max(account_limiter.retry_after(acct_key), ip_limiter.retry_after(ip_key))
@@ -129,7 +163,7 @@ def login(body: LoginRequest, request: Request, response: Response, db: Session 
     account_limiter.reset(acct_key)
     db.query(RefreshToken).filter(RefreshToken.user_id == user.id,
                                   RefreshToken.expires_at < _now()).delete()  # housekeeping
-    return _issue_session(db, user, response)
+    return _issue_session(db, user, response, claim_guest_data(db, user, guest))
 
 
 @router.post("/guest", response_model=SessionOut)

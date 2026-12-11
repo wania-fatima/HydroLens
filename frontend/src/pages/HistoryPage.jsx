@@ -2,9 +2,9 @@
 // Retention extras (docs/data_retention.md): storage use with an 80% warning, delete an item,
 // export the whole history as a ZIP. Items whose enhanced image left the cache are rebuilt on View.
 // Level-up: tick several cards to export or delete them together.
-import { Archive, CheckCircle2, Eye, Loader2, Search, Trash2, UploadCloud, X } from "lucide-react";
+import { Archive, CheckCircle2, Eye, FileSpreadsheet, Loader2, Search, Trash2, UploadCloud, X } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Link } from "react-router-dom";
+import { Link, useLocation } from "react-router-dom";
 import { api, downloadFile } from "../api.js";
 import { cap } from "../components/DetectionOverlay.jsx";
 import { SPECIES_COLORS } from "../constants.js";
@@ -163,13 +163,15 @@ function Locked() {
 
 export default function HistoryPage() {
   const session = useSession();
+  const location = useLocation();
   const [status, setStatus] = useState("all");
   const [search, setSearch] = useState("");
   const q = useDebounced(search);
   const [data, setData] = useState({ items: [], total: 0, page: 0, pages: 1 });
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
-  const [notice, setNotice] = useState("");
+  const [notice, setNotice] = useState(location.state?.notice || "");
+  const [reporting, setReporting] = useState(false);
   const [usage, setUsage] = useState(null);
   const [exporting, setExporting] = useState(false);
   const [selected, setSelected] = useState(() => new Map()); // id -> item
@@ -273,6 +275,19 @@ export default function HistoryPage() {
     }
   }
 
+  async function speciesReport() {
+    setReporting(true);
+    setError("");
+    try {
+      const day = new Date().toISOString().slice(0, 10).replaceAll("-", "");
+      await downloadFile("/api/v1/history/report.csv", `hydrolens_species_report_${day}.csv`);
+    } catch (e) {
+      setError(e.message);
+    } finally {
+      setReporting(false);
+    }
+  }
+
   async function exportAll() {
     setExporting(true);
     setNotice("");
@@ -302,6 +317,10 @@ export default function HistoryPage() {
         </div>
         <div className="history-tools">
           <UsageBar usage={usage} />
+          <button className="btn btn-outline" onClick={speciesReport} disabled={reporting || !usage?.images}
+            title="One row per image with the count of each species (FR6.7)">
+            {reporting ? <Loader2 size={16} className="spin" /> : <FileSpreadsheet size={16} />} Species CSV
+          </button>
           <button className="btn btn-dark" onClick={exportAll} disabled={exporting || !usage?.images}>
             {exporting ? <Loader2 size={16} className="spin" /> : <Archive size={16} />} Export all (ZIP)
           </button>

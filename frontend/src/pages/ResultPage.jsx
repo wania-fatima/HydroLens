@@ -1,13 +1,14 @@
 // Mockup M2: Processing Result Dashboard (FR2.1-FR2.9).
 // Extras: Detections / Before-After view switch, and list <-> box highlighting.
-import { ArrowLeft, Download, Loader2, SplitSquareHorizontal } from "lucide-react";
+import { ArrowLeft, Clock, Download, Loader2, SplitSquareHorizontal } from "lucide-react";
 import { useEffect, useState } from "react";
-import { Link, useParams } from "react-router-dom";
+import { Link, useLocation, useParams } from "react-router-dom";
 import { api } from "../api.js";
 import BeforeAfter from "../components/BeforeAfter.jsx";
 import DetectionOverlay, { cap, pct } from "../components/DetectionOverlay.jsx";
 import { SPECIES_COLORS } from "../constants.js";
 import { useAuthImage } from "../hooks.js";
+import { useSession } from "../session.js";
 
 export function useResult(id) {
   const [image, setImage] = useState(null);
@@ -21,6 +22,8 @@ export function useResult(id) {
 
 export default function ResultPage() {
   const { id } = useParams();
+  const location = useLocation();
+  const isGuest = useSession()?.role === "guest";
   const { image, error, result } = useResult(id);
   const [view, setView] = useState("detections");
   const [active, setActive] = useState(null);
@@ -48,6 +51,15 @@ export default function ResultPage() {
         </div>
         <Link className="btn btn-dark" to="/upload"><ArrowLeft size={16} /> New image</Link>
       </header>
+
+      {isGuest && (
+        <p className="msg msg-warn keep-result" role="status">
+          <Clock size={16} aria-hidden="true" />
+          <span className="grow">Guest results are deleted after 24 hours. Create a free account to keep this result in
+            your history.</span>
+          <Link className="btn btn-primary btn-sm" to="/login" state={{ from: location.pathname }}>Keep this result</Link>
+        </p>
+      )}
 
       {/* FR2.6 summary cards */}
       <div className="stats">

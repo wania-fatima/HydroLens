@@ -200,3 +200,46 @@ def test_limiter_unlocks_after_lockout():
     assert lim.retry_after("k") == 0
     now[0] = 400; lim.fail("k"); now[0] = 470; lim.fail("k")  # failures 70 s apart: outside window
     assert lim.retry_after("k") == 0
+
+
+# ---------------------------------------------------------------- FR1.7 keep Guest results
+ROOT = "/api/v1"
+
+
+def _guest_with_images(client, n=2):
+    from tests.test_images import upload
+    g = {"Authorization": f"Bearer {client.post(f'{ROOT}/auth/guest').json()['access_token']}"}
+    ids = [upload(client, g).json()["id"] for _ in range(n)]
+    return g, ids
+
+
+def test_register_keeps_guest_results(client):
+    g, ids = _guest_with_images(client)
+    r = client.post(f"{ROOT}/auth/register", headers=g,
+                    json={"email": "kai@x.org", "username": "kai", "password": "ocean1234"})
+    assert r.status_code == 201 and r.json()["claimed_images"] == 2
+    h = {"Authorization": f"Bearer {r.json()['access_token']}"}
+    for i in ids:  # now the Researcher's, and no longer the Guest's
+        assert client.get(f"{ROOT}/images/{i}", headers=h).status_code == 200
+        assert client.get(f"{ROOT}/images/{i}", headers=g).status_code == 404
+    from app.database import SessionLocal
+    from app.models import Image
+    with SessionLocal() as db:
+        assert all(db.get(Image, i).guest_id is None for i in ids)  # so the 24 h guest clean-up skips them
+
+
+def test_login_keeps_guest_results_and_others_cannot_claim(client):
+    client.post(f"{ROOT}/auth/register", json={"email": "kai@x.org", "username": "kai", "password": "ocean1234"})
+    g, ids = _guest_with_images(client, 1)
+    # no token, a forged token or a Researcher token claim nothing
+    for headers in ({}, {"Authorization": "Bearer not-a-token"}):
+        r = client.post(f"{ROOT}/auth/login", headers=headers, json={"identifier": "kai", "password": "ocean1234"})
+        assert r.json()["claimed_images"] == 0
+    other = client.post(f"{ROOT}/auth/register", json={"email": "eve@x.org", "username": "eve", "password": "ocean1234"})
+    r = client.post(f"{ROOT}/auth/login", headers={"Authorization": f"Bearer {other.json()['access_token']}"},
+                    json={"identifier": "kai", "password": "ocean1234"})
+    assert r.json()["claimed_images"] == 0
+    r = client.post(f"{ROOT}/auth/login", headers=g, json={"identifier": "kai", "password": "ocean1234"})
+    assert r.json()["claimed_images"] == 1
+    bad = client.post(f"{ROOT}/auth/login", headers=g, json={"identifier": "kai", "password": "wrong-pass1"})
+    assert bad.status_code == 401  # a failed sign-in never moves anything
