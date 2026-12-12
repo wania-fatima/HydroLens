@@ -149,8 +149,22 @@ class EnhancementDecoder(nn.Module):
         nn.init.zeros_(self.out.bias)
 
     def forward(self, img, e1, e2, p3, p4, p5):
+        if self.training and torch.is_autocast_enabled(img.device.type):
+            # FP32 while training: this decoder has no normalisation, so its activations are unbounded and
+            # overflowed FP16 in Kaggle run 4 (epoch 5). Inference keeps the autocast dtype.
+            with torch.autocast(img.device.type, enabled=False):
+                return self._forward(*(t.float() for t in (img, e1, e2, p3, p4, p5)))
+        return self._forward(img, e1, e2, p3, p4, p5)
+
+    def _forward(self, img, e1, e2, p3, p4, p5):
         d = self.u0(self.u1(self.u2(self.u3(self.u4(p5, p4), p3), e2), e1), img)
-        return (img + self.out(d)).clamp(0, 1)
+        out = img + self.out(d)
+        if self.training:
+            # straight-through clamp: the forward value is clamped as at inference, but the gradient passes.
+            # A plain clamp gives zero gradient to any pixel outside [0, 1], so the loss could never pull it
+            # back; PSNR fell every epoch (15.8 -> 9.2 dB) until the decoder overflowed.
+            return out + (out.clamp(0, 1) - out).detach()
+        return out.clamp(0, 1)
 
 
 class PAN(nn.Module):

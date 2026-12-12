@@ -296,3 +296,19 @@ def test_batchnorm_statistics_are_restored_after_a_bad_batch():
     for b, s in zip(bufs, saved):
         b.copy_(s)
     assert all_finite(bufs) and model_finite(net)
+
+
+def test_enhancement_output_clamped_but_gradient_passes_while_training():
+    """A plain clamp gave zero gradient to out-of-range pixels, so enhancement drifted until it overflowed."""
+    from hydrolens_ml.models.unimamba import EnhancementDecoder
+    dec = EnhancementDecoder()
+    torch.nn.init.constant_(dec.out.bias, 2.0)        # push every pixel far above 1
+    img = torch.rand(1, 3, 64, 64)
+    feats = [torch.randn(1, c, 64 // s, 64 // s) for c, s in ((64, 2), (64, 4), (128, 8), (192, 16), (384, 32))]
+    dec.train()
+    y = dec(img, *feats)
+    assert y.max() <= 1.0
+    torch.nn.functional.l1_loss(y, img).backward()
+    assert dec.out.bias.grad.abs().sum() > 0           # the loss can pull the pixels back
+    dec.eval()
+    assert dec(img, *feats).max() <= 1.0

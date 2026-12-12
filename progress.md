@@ -27,7 +27,7 @@ session (newest entries at the bottom of each phase; the **Current status** box 
 send the results cell. Click through
 Upload → Result (try Before / After) → Compare → Export, and Batch Processing, at http://localhost:3000.
 **Next action (user):** run notebook 03 step 3 (UniMamba training) on Kaggle and send the results cell.
-**Next action (user):** rerun notebook 03 step 3 from scratch (run 3 stopped at epoch 7, fixed 2026-12-11); take `docs/supervisor_brief.md` to the supervisor.
+**Next action (user):** rerun notebook 03 step 3 from scratch (run 4 stopped at epoch 5, fixed 2026-12-12); take `docs/supervisor_brief.md` to the supervisor.
 **Next action (Claude):** Phase 3 evaluation once UniMamba is trained; plug the trained model into the web app; slides for the 30% evaluation.
 
 ---
@@ -713,6 +713,17 @@ the end-of-epoch check looked only at weights, so the broken epoch 6 was saved a
 - SS2D blocks run in FP32 while training (the classic Mamba FP16 overflow; T4 has no bfloat16). Inference stays FP16.
 Tests: 2 new (FP32 SS2D under autocast, BatchNorm restore); CPU smoke run OK. **Rerun from scratch** (the epoch-6
 last.pt is damaged): do not add the failed version's output as input.
+
+### Training run 4 stopped at epoch 5: enhancement clamp blocked its own gradient (2026-12-12)
+With the BatchNorm fix, detection kept improving (mAP@0.5 0.11 → 0.21 by epoch 4), but enhancement got worse
+from epoch 0 (PSNR 15.8 → 11.6 → 12.1 → 10.7 → 9.2, train L1 0.08 → 0.3) and at epoch 5 every batch overflowed.
+Cause: the decoder output was `(img + residual).clamp(0, 1)`. A clamp gives zero gradient to pixels outside [0, 1],
+so once pixels drifted out, the loss could not pull them back; the drift grew until the un-normalised decoder
+overflowed FP16. GradNorm read the rising enhancement loss as a slow task and raised w_enh to 1.5, speeding it up.
+The same pattern is visible in run 3 (PSNR 17.7 at epoch 3, then falling). Fixes:
+- straight-through clamp while training (value clamped as at inference, gradient passes); inference unchanged;
+- the enhancement decoder runs in FP32 while training (inference stays FP16).
+Tests: 1 new (43 passed); CPU smoke run OK. Rerun from scratch.
 
 ---
 
