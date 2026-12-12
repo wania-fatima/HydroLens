@@ -725,6 +725,16 @@ The same pattern is visible in run 3 (PSNR 17.7 at epoch 3, then falling). Fixes
 - the enhancement decoder runs in FP32 while training (inference stays FP16).
 Tests: 1 new (43 passed); CPU smoke run OK. Rerun from scratch.
 
+### SDS submission copy: Chapter 3 only (2026-12-12)
+`FYP FINAL DOCXS/HydroLens_SDS_Chapter3 (final).docx` (+ preview PDF, 37 pages): same front pages, contents and
+lists rebuilt for Chapter 3 only, then Plagiarism Report and References. Checked against Final Report Template Ch 3 /
+Appendix C. Changes: class diagram (User end of owns/uploads 0..1 for guest rows; dependencies for Principal, Imaging,
+Reports; note for FailureLimiter), ER diagram (same 0..1, label overlap), state diagram ("model error / store reason"),
+training activity diagram redrawn with swimlanes and sequential steps as in the code. Table 3.5 is now "Starting
+Training Configuration" with a Tuning row (final values go to the final report), so retuning cannot contradict it.
+No Chapter 3 table crosses a page (only the 60-row abbreviations list). Diagram sources updated in
+`SDS diagrams/black-and-white (draw.io)/`. The full Ch 1-3 SDS still repeats "AI" atop each abbreviations page.
+
 ---
 
 ## Documents
