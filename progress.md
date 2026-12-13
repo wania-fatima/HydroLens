@@ -755,6 +755,27 @@ An outside edit of the SDS (Downloads copy) was checked line by line against the
 - **Code:** `train_unimamba.py` fitness targets 0.78 / 26 -> 0.787 / 22 (revised SRS PER-2 / PER-1). Only changes which
   epoch is saved as best.pt; ML tests 43 passed, 1 skipped.
 
+### SDS v3: Chapters 3-5 for the first increment (~30%) (2026-12-13)
+`FYP FINAL DOCXS/HydroLens_SDS_Chapter3-5 (v3).docx` (+ preview PDF, 57 pages); v2 left untouched. Follows the Final
+Report Template (FA25) for Ch 4/5. Scope stated in Table 4.1: Module 1 and Module 2 complete; Module 3/3a/3b implemented
+up to full training (size/speed verified); two-stage baseline trained and evaluated (FE-3b.5); web <-> model through the
+Predictor interface with the placeholder. Modules 4-8 (except baseline results) left to the final report.
+- **Ch 4 Implementation:** scope table; methodology (data, preprocessing, features, training, advanced techniques,
+  deployment); 3 algorithms as pseudocode (upload validation, sign-in lockout, partial-supervision step with GradNorm);
+  4.2 baseline results (UIEB test: raw 16.94 / gray-world 18.63 / FUnIE 18.21 dB; URPC test: YOLOv8s mAP50 0.787,
+  FUnIE->YOLO 0.427; T4 speed table) + 2 grayscale training graphs from the Colab logs (FUnIE 40 ep, YOLOv8s ep 1-56
+  of 80) + UniMamba status (training-run failures and fixes); security table; libraries/SDKs with pinned versions;
+  3 UI screenshots (sign-in/register, Researcher upload, Guest rejected GIF + quota); deployment containers.
+- **Ch 5 Testing:** suite totals from a fresh run today (backend 69 passed, frontend 41 passed, ML 43 passed + 1
+  skipped: Windows symlink test); unit tables (12 model, 9 web), functional (Module 1, Module 2), decision tables
+  (Guest limit, lockout, upload validation), integration (ownership, FIFO, Predictor, REL-2, REL-3, guest claim, Docker health).
+- **Conflicts fixed:** Ch 3 no longer says results go to "Chapter 5 of the final report" (now Section 4.2 / final report);
+  References -> Ch 6, Plagiarism -> Ch 7 (template order); duplicate datasets table dropped (Ch 4 cites Table 3.14);
+  HTTPS note added to 4.6 (Ch 3 says HTTPS in deployment, local Docker serves HTTP); abbreviations added (AP, COCO,
+  FP16, FP32, GIF, IP, SDK, SQL, XSS). "CI" avoided (it means Communications Interface in the abbreviations).
+- Figures also saved in `FYP FINAL DOCXS/SDS v3 figures/`. Builder: scratchpad `build_v3.py` + `v3content.py`
+  (session scratchpad, not kept). Screenshots taken from `dev` run locally on SQLite (ports 8010/5180).
+
 ---
 
 ## Documents
