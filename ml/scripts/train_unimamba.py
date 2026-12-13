@@ -25,7 +25,7 @@ GPU memory: mixed precision (FP16 autocast + loss scaling) on by default; enhanc
 (effective batch N x --batch). scripts/memcheck_unimamba.py measures the peak memory of each option.
 
 Validation after each epoch on URPC valid (mAP@0.5) and UIEB val (PSNR / SSIM), with the EMA weights.
-best.pt = the epoch with the highest  fitness = (mAP@0.5 / 0.78 + PSNR / 26) / 2,  each task scored
+best.pt = the epoch with the highest  fitness = (mAP@0.5 / 0.787 + PSNR / 22) / 2,  each task scored
 against its SRS target, so neither task can win by ruining the other.
 
 Ablations (BO-10 / FE-8.2), each a separate run with its own --out:
@@ -58,7 +58,7 @@ from hydrolens_ml.evaluation import evaluate_detection, evaluate_enhancement
 from hydrolens_ml.losses import DetectionLoss, EnhancementLoss, GradNorm, UncertaintyWeighting, task_grad_stats
 from hydrolens_ml.models.unimamba import UniMamba
 
-TARGET_MAP50, TARGET_PSNR = 0.78, 26.0   # SRS BO-3 / PER-2 and BO-2 / PER-1
+TARGET_MAP50, TARGET_PSNR = 0.787, 22.0   # revised SRS BO-3 / PER-2 (78.7%) and BO-2 / PER-1 (22 dB)
 LOG_COLS = ["epoch", "lr", "loss", "det_box", "det_cls", "det_obj", "enh_l1", "enh_ssim", "enh_vgg", "w_det", "w_enh",
             "cos_stem", "cos_stage4", "cos_stage5",
             "map50", "map50_95", "precision", "recall", "psnr", "ssim", "fitness", "minutes"]

@@ -735,6 +735,26 @@ Training Configuration" with a Tuning row (final values go to the final report),
 No Chapter 3 table crosses a page (only the 60-row abbreviations list). Diagram sources updated in
 `SDS diagrams/black-and-white (draw.io)/`. The full Ch 1-3 SDS still repeats "AI" atop each abbreviations page.
 
+### SDS Chapter 3 "final v2": merged review edits, corrected diagrams (2026-12-13)
+`FYP FINAL DOCXS/HydroLens_SDS_Chapter3 (final v2).docx` (+ preview PDF, 36 pages); "(final)" left untouched.
+An outside edit of the SDS (Downloads copy) was checked line by line against the code on `dev` / `ml/`.
+- **Kept (true to the code):** worker logs errors with time + image ID (REL-4); results via GET /images/{id} (FR3.12);
+  side-by-side viewer with synced zoom/pan + upload time remaining; "Fair two-stage comparison" row in Table 3.6
+  (`scripts/train_cascade_yolo.py`); 42.7% called the initial test without retraining; fitness "based on PER-1, PER-2".
+- **Reverted (wrong vs the code):** Guests can batch (batches are Researcher-only, 403); Reports / species CSV /
+  keep-guest-results removed (`reports.py`, `report.csv` exist); typo "on the on the".
+- **Citations:** the reference list was unnumbered, so [3]/[6]/[30]/[31] pointed nowhere. List numbered [1]-[19]; Chapter 3
+  cites UIEB [3], EUVP/FUnIE-GAN [8], Mamba [9], VMamba [10], Mamba-2 [11], ResNet [12], GradNorm [13], Kendall [14],
+  URPC [18], YOLOv8 [19]. Still uncited: [1], [2], [4]-[7] (user to decide keep/drop).
+- **Diagrams:** 3.1 wider gaps, labels no longer cut, DB/file arrows from the whole backend panel; 3.4 new fitness;
+  3.5 Image --uses--> ImageStatus (was reversed); 3.6 note moved off the class box; 3.7 alt (upload valid/invalid),
+  par (worker vs polling), inner alt (success/error); 3.8 actor User, alt Researcher/Guest 403, alt valid/invalid file,
+  par, alt success/error, CSV kept; 3.10 input-skip arrow into the last decoder block. Rejected suggestions: drop ZIP /
+  storage use, rename BeforeAfter, drop Reports, add routers to 3.5, drop CSV.
+- **Backbone text (3.3.5):** now says "hybrid VMamba backbone (FE-3.1)": ResNet-18 stages at 1/2-1/8, SS2D (Mamba-2) at 1/16, 1/32.
+- **Code:** `train_unimamba.py` fitness targets 0.78 / 26 -> 0.787 / 22 (revised SRS PER-2 / PER-1). Only changes which
+  epoch is saved as best.pt; ML tests 43 passed, 1 skipped.
+
 ---
 
 ## Documents
