@@ -812,11 +812,16 @@ Inspected `ml/runs/unimamba_run5/last.zip` (the checkpoint) on CPU:
   weight decay, so the enhancement loss kept scaling those features up until FP16 overflowed. The drifting running
   statistics also explain the train/val gap (training L1 ~0.1 while validation PSNR fell).
 - GradNorm's own Adam state exploded (m = 7e5) and its weights hit the bounds within 3 epochs (both runs 4 and 5).
-Fixes (commit below): stem BatchNorm frozen when pretrained (ImageNet statistics and scales, standard for detector
-fine-tuning; convolutions still train); GradNorm step 0.025 → 0.002; stop when the loss scale drops below 1, or when
-validation fitness stays below 60% of the best for 2 epochs (run 5 would have stopped at epoch 8 instead of running 10 h
-dead); a suspicious epoch does not overwrite last.pt; loss scale printed every epoch. Notebook: `MAX_HOURS` (1.5 h
-check first, then resume with 10.5). 45 ML tests pass; CPU smoke run OK. SDS text unaffected.
+Fix, checked with a CPU stress test (enhancement training at 10-50x the real learning rate): freezing the stem
+BatchNorm (first attempt, commit 60b879e) made it WORSE (features the decoder reads grew to ~400 vs ~5), so it was
+replaced: the enhancement decoder now GroupNorms every backbone feature it reads (it gains nothing from larger
+features; no running statistics, so no 256/640 px train/eval gap). The stress test could not reproduce run 5's
+blow-up on CPU (it needs the full GPU setup), so the safety net is the new early stop: stop when the AMP loss scale
+drops below 1, or when validation fitness stays below 60% of the best for 2 epochs (run 5 would have stopped at
+epoch 8, not 10 h later); a suspicious epoch does not overwrite last.pt; loss scale and the largest stem BatchNorm
+scale printed every epoch. GradNorm step 0.025 -> 0.002. Old checkpoints still load (decoder_norm defaults off;
+training turns it on). Notebook: `MAX_HOURS` (1.5 h check first, then resume with 10.5). Tests pass; CPU training
++ resume OK. SDS text unaffected.
 
 ---
 

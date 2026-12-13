@@ -314,18 +314,17 @@ def test_enhancement_output_clamped_but_gradient_passes_while_training():
     assert dec(img, *feats).max() <= 1.0
 
 
-def test_stem_batchnorm_frozen_while_training():
-    """Run 5: the enhancement loss drove the layer1 BatchNorm scales from 2.8 to 41 until FP16 overflowed.
-    With a pretrained stem its BatchNorm layers keep their statistics and scales; the convolutions still train."""
-    m = UniMamba(pretrained=False, freeze_stem_bn=True).train()
-    bns = [b for b in m.stem.modules() if isinstance(b, torch.nn.BatchNorm2d)]
-    assert bns and all(not b.training for b in bns)
-    assert all(not p.requires_grad for b in bns for p in b.parameters())
-    before = [b.running_var.clone() for b in bns]
-    out = m(torch.rand(2, 3, 64, 64), tasks=("enhance",))["enhanced"]
-    out.mean().backward()
-    assert all(torch.equal(b.running_var, v) for b, v in zip(bns, before))
-    assert m.stem.s2[0].weight.grad is not None                   # the convolutions still learn
-    assert all(p.requires_grad for p in m.shared_groups()["stem"])
-    assert all(b.training for b in m.neck.modules() if isinstance(b, torch.nn.BatchNorm2d))  # only the stem is frozen
-    assert UniMamba(pretrained=False).stem.freeze_bn is False    # default follows `pretrained`
+def test_decoder_normalises_backbone_features():
+    """Run 5: the enhancement loss scaled the layer1 features up until FP16 overflowed and training froze.
+    The decoder reads GroupNorm-ed backbone features, so it gains nothing from larger ones."""
+    m = UniMamba(pretrained=False, decoder_norm=True).train()
+    assert all(isinstance(n, torch.nn.GroupNorm) for n in m.decoder.norms)
+    assert all(isinstance(n, torch.nn.Identity) for n in UniMamba(pretrained=False).decoder.norms)  # old checkpoints
+    assert not m.stem.freeze_bn                                   # BatchNorm keeps learning (freezing made it worse)
+    # scaling a backbone feature does not change the decoder's output (no reward for larger features)
+    d = m.decoder.eval()
+    img = torch.rand(1, 3, 64, 64)
+    feats = [torch.randn(1, c, 64 // s, 64 // s) for c, s in ((64, 2), (64, 4), (128, 8), (192, 16), (384, 32))]
+    torch.nn.init.normal_(d.out.weight, std=0.1)
+    a, b = d(img, *feats), d(img, feats[0], feats[1] * 13, *feats[2:])
+    assert torch.allclose(a, b, atol=1e-5)

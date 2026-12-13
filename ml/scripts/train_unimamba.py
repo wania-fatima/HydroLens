@@ -153,6 +153,12 @@ def all_finite(tensors) -> bool:
     return bool(torch.stack([t.detach().float().abs().amax() for t in tensors]).isfinite().all()) if tensors else True
 
 
+def stem_gamma(model) -> float:
+    """Largest BatchNorm scale in the ResNet stem (ImageNet values are below ~4; run 5 reached 41 before it broke)."""
+    return max(float(m.weight.detach().abs().max()) for m in model.stem.modules()
+               if isinstance(m, torch.nn.BatchNorm2d) and m.weight is not None)
+
+
 def model_finite(model) -> bool:
     return all_finite(list(model.parameters()) + list(model.buffers()))
 
@@ -198,7 +204,7 @@ def main(argv=None):
     iters = len(det_dl)  # one epoch = one pass over URPC train, for every variant (same training length)
 
     config = {"nc": len(paths.SPECIES), "mamba": a.mamba, "depths": list(a.depths), "skips": not a.no_skips,
-              "scan": a.scan, "d_state": a.d_state}
+              "scan": a.scan, "d_state": a.d_state, "decoder_norm": True}
     model = UniMamba(**config, pretrained=not a.no_pretrained).to(device)
     model.set_grad_checkpointing(a.grad_checkpoint)
     det_loss, enh_loss = DetectionLoss(model.nc), EnhancementLoss(vgg=not a.no_vgg).to(device)
@@ -367,7 +373,8 @@ def main(argv=None):
                   f"| PSNR {v['psnr']:.2f} SSIM {v['ssim']:.3f} | fitness {fitness:.3f} (best {best:.3f}) "
                   f"| w_det {w[0]:.2f} w_enh {w[1]:.2f} | grad cos " + " ".join(f"{k} {c}" for k, c in zip(shared, cos))
                   + (f" | skipped {skipped} non-finite steps" if skipped else "")
-                  + (f" | loss scale {scaler.get_scale():.0f}" if amp else "") + f" | {mins:.1f} min", flush=True)
+                  + (f" | loss scale {scaler.get_scale():.0f}" if amp else "")
+                  + f" | stem max BN gamma {stem_gamma(model):.2f} | {mins:.1f} min", flush=True)
             if a.max_hours and time.time() - t_start > a.max_hours * 3600 and epoch + 1 < a.epochs:
                 print(f"Stopping after {a.max_hours} h. Run the same command again to resume from last.pt.")
                 return

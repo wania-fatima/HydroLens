@@ -64,14 +64,11 @@ class ConvAct(nn.Sequential):
 class ResNetStem(nn.Module):
     """The first three stages of torchvision's ResNet-18: features at 1/2, 1/4, 1/8 (64, 64, 128 ch).
 
-    freeze_bn (default when pretrained): the BatchNorm layers keep their ImageNet statistics and scales (eval mode,
-    no gradient), as is standard when a detector fine-tunes a pretrained backbone; the convolutions still train.
-    Why: the enhancement decoder (no normalisation) reads these features through skip connections, and in Kaggle
-    run 5 the enhancement loss drove the layer1 BatchNorm scales from 2.8 to 41 (BatchNorm scales get no weight
-    decay); the activations grew until FP16 overflowed, the AMP loss scale fell to 4.5e-13 and training froze.
-    Frozen statistics also remove the train/eval gap from mixing 256 px enhancement crops and 640 px mosaics."""
+    freeze_bn (off by default): the BatchNorm layers keep their ImageNet statistics and scales (eval mode, no
+    gradient). Kept as an option only: a stress test showed that with frozen BatchNorm the convolutions scale the
+    features up even faster when the enhancement decoder asks for it; the fix is the decoder's input GroupNorm."""
 
-    def __init__(self, pretrained: bool, freeze_bn: bool | None = None):
+    def __init__(self, pretrained: bool, freeze_bn: bool = False):
         super().__init__()
         from torchvision.models import ResNet18_Weights, resnet18
 
@@ -81,7 +78,7 @@ class ResNetStem(nn.Module):
         self.s8 = r.layer2
         self.register_buffer("mean", torch.tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1), persistent=False)
         self.register_buffer("std", torch.tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1), persistent=False)
-        self.freeze_bn = pretrained if freeze_bn is None else freeze_bn
+        self.freeze_bn = freeze_bn
         if self.freeze_bn:
             for m in self.modules():
                 if isinstance(m, nn.BatchNorm2d):
@@ -160,9 +157,15 @@ class EnhancementDecoder(nn.Module):
     """skips=False is the BO-10(c) ablation: the decoder upsamples from 1/32 alone, without the encoder
     features of the finer levels (the residual connection to the input image, FE-3a.2, stays)."""
 
-    def __init__(self, ch=(64, 64, 128, 192, 384), skips: bool = True):
+    def __init__(self, ch=(64, 64, 128, 192, 384), skips: bool = True, norm: bool = True):
         super().__init__()
         e1, e2, p3, p4, p5 = ch
+        # GroupNorm on every backbone feature the decoder reads (not on the input image, which carries the true
+        # colours). Without it the decoder is rewarded for larger shared features: in Kaggle run 5 the enhancement
+        # loss scaled the ResNet layer1 features up 13x (BatchNorm scales 2.8 -> 41) until FP16 overflowed and
+        # training froze. GroupNorm makes the decoder blind to the scale of its inputs, so that pressure is gone,
+        # and it has no running statistics (no train/eval gap between 256 px crops and 640 px images).
+        self.norms = nn.ModuleList(nn.GroupNorm(8, c) if norm else nn.Identity() for c in ch)
         self.u4, self.u3 = Up(p5, p4, 128, skips), Up(128, p3, 96, skips)
         self.u2, self.u1 = Up(96, e2, 64, skips), Up(64, e1, 32, skips)
         self.u0 = Up(32, 3, 16, skips)
@@ -179,6 +182,7 @@ class EnhancementDecoder(nn.Module):
         return self._forward(img, e1, e2, p3, p4, p5)
 
     def _forward(self, img, e1, e2, p3, p4, p5):
+        e1, e2, p3, p4, p5 = (n(f) for n, f in zip(self.norms, (e1, e2, p3, p4, p5)))
         d = self.u0(self.u1(self.u2(self.u3(self.u4(p5, p4), p3), e2), e1), img)
         out = img + self.out(d)
         if self.training:
@@ -248,13 +252,13 @@ class UniMamba(nn.Module):
 
     def __init__(self, nc: int = 4, pretrained: bool = True, mamba: int = 2, depths=(2, 2), neck: int = 96,
                  skips: bool = True, scan: str = "cross4", d_state: int | None = None,
-                 freeze_stem_bn: bool | None = None):
+                 freeze_stem_bn: bool = False, decoder_norm: bool = False):
         super().__init__()
         self.nc = nc
         self.stem = ResNetStem(pretrained, freeze_stem_bn)
         self.stage4 = MambaStage(128, 192, depths[0], mamba, scan, d_state)
         self.stage5 = MambaStage(192, 384, depths[1], mamba, scan, d_state)
-        self.decoder = EnhancementDecoder(skips=skips)
+        self.decoder = EnhancementDecoder(skips=skips, norm=decoder_norm)
         self.neck = PAN(c=neck)
         self.head = DetectHead(nc, neck)
 
