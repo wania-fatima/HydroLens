@@ -823,6 +823,15 @@ scale printed every epoch. GradNorm step 0.025 -> 0.002. Old checkpoints still l
 training turns it on). Notebook: `MAX_HOURS` (1.5 h check first, then resume with 10.5). Tests pass; CPU training
 + resume OK. SDS text unaffected.
 
+### Run 6 (1.5 h check): stopped itself at epoch 3, FP16 overflow elsewhere; losses moved to FP32 (2026-12-13)
+Kaggle commit d56c36c. Epochs 0-2 learned (fitness 0.414 -> 0.456 -> 0.468, mAP50 0.148 -> 0.208, PSNR 14.1-16.0) and the
+stem BatchNorm stayed at ImageNet size (max gamma 0.73-0.75), so the run-5 blow-up is fixed. But the AMP loss scale was
+already 2 after epoch 0 (from 65536) and fell to 0.5 at epoch 3 iter 200 (an L1 spike to 0.39 just before); the new
+guard stopped the run after 32 min instead of 10 h. CPU probe (FP32, real data, 60 steps): largest weight gradient 1.6,
+largest activation gradient 0.1, no spikes, so the overflow comes from FP16 arithmetic, not from large gradients.
+Fix: both losses now run in FP32 (outputs cast, autocast off: box areas, SSIM variances, VGG features), and every
+overflow step prints which weights got inf/NaN gradients (first 20), so the next run names the culprit if any remain.
+
 ---
 
 ## Documents

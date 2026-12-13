@@ -153,6 +153,13 @@ def all_finite(tensors) -> bool:
     return bool(torch.stack([t.detach().float().abs().amax() for t in tensors]).isfinite().all()) if tensors else True
 
 
+def fp32_tree(x):
+    """Cast every floating tensor in a nested list/tuple to FP32 (the detection outputs per scale)."""
+    if torch.is_tensor(x):
+        return x.float() if x.is_floating_point() else x
+    return type(x)(fp32_tree(v) for v in x)
+
+
 def stem_gamma(model) -> float:
     """Largest BatchNorm scale in the ResNet stem (ImageNet values are below ~4; run 5 reached 41 before it broke)."""
     return max(float(m.weight.detach().abs().max()) for m in model.stem.modules()
@@ -226,7 +233,7 @@ def main(argv=None):
 
     scaler = torch.amp.GradScaler("cuda", enabled=amp)
     ema = ModelEMA(model)
-    start, best, prev_map50, low_epochs = 0, -1.0, 0.0, 0
+    start, best, prev_map50, low_epochs, overflow_reports = 0, -1.0, 0.0, 0, 0
     last = a.out / "last.pt"
     if last.exists():
         ck = torch.load(last, map_location=device, weights_only=False)
@@ -273,14 +280,18 @@ def main(argv=None):
                 with torch.autocast(device, enabled=amp):
                     l_det, d = zero, {"box": zero, "cls": zero, "obj": zero}
                     l_enh, e = zero, {"l1": zero, "ssim": zero, "vgg": zero}
+                    # the losses run in FP32 (fp32_tree): box areas, SSIM variances and VGG features are where FP16
+                    # overflows or cancels (run 6: the AMP loss scale fell from 65536 to 2 in the first epoch)
                     if do_det:
                         imgs, targets = next(det_it)
-                        l_det, d = det_loss(model(imgs.to(device, non_blocking=True), tasks=("detect",))["det"],
-                                            targets, a.imgsz)
+                        det_out = fp32_tree(model(imgs.to(device, non_blocking=True), tasks=("detect",))["det"])
+                        with torch.autocast(device, enabled=False):
+                            l_det, d = det_loss(det_out, targets, a.imgsz)
                     if do_enh:
                         x, y = next(enh_iter)
-                        l_enh, e = enh_loss(model(x.to(device, non_blocking=True), tasks=("enhance",))["enhanced"],
-                                            y.to(device, non_blocking=True))
+                        enh_out = model(x.to(device, non_blocking=True), tasks=("enhance",))["enhanced"].float()
+                        with torch.autocast(device, enabled=False):
+                            l_enh, e = enh_loss(enh_out, y.to(device, non_blocking=True).float())
                     loss = uw([l_det, l_enh]) if uw else gn([l_det, l_enh]) if gn else a.w_det * l_det + a.w_enh * l_enh
                 if not (torch.isfinite(loss) and all_finite(bn_bufs)):
                     # an overflow in this batch: skip it rather than let NaN reach the weights, the GradNorm weights
@@ -309,7 +320,14 @@ def main(argv=None):
                 scaler.scale(loss / accum).backward()
                 if (i + 1) % accum == 0 or i + 1 == iters:
                     scaler.unscale_(opt)
-                    torch.nn.utils.clip_grad_norm_(model.parameters(), 10.0)
+                    gnorm = torch.nn.utils.clip_grad_norm_(model.parameters(), 10.0)
+                    if amp and not torch.isfinite(gnorm) and overflow_reports < 20:
+                        # which weights got inf/NaN gradients (the step is skipped by the scaler and the scale halves)
+                        overflow_reports += 1
+                        bad = [n for n, p in model.named_parameters() if p.grad is not None
+                               and not torch.isfinite(p.grad).all()]
+                        print(f"  FP16 overflow at epoch {epoch} iter {i} (scale {scaler.get_scale():.0f}): "
+                              f"{len(bad)} tensors, first: {', '.join(bad[:6])}", flush=True)
                     scaler.step(opt)
                     scaler.update()
                     opt.zero_grad(set_to_none=True)
