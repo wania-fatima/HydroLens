@@ -27,7 +27,7 @@ session (newest entries at the bottom of each phase; the **Current status** box 
 send the results cell. Click through
 Upload → Result (try Before / After) → Compare → Export, and Batch Processing, at http://localhost:3000.
 **Next action (user):** run notebook 03 step 3 (UniMamba training) on Kaggle and send the results cell.
-**Next action (user):** rerun notebook 03 step 3 from scratch (run 5 froze at epoch 7, 2026-12-13: diagnosis pending, send the run's last.pt + log.csv); take `docs/supervisor_brief.md` to the supervisor.
+**Next action (user):** rerun notebook 03 step 3 from scratch (run 5 froze at epoch 7; fixed 2026-12-13: 1.5 h check run first, then resume); take `docs/supervisor_brief.md` to the supervisor.
 **Next action (Claude):** Phase 3 evaluation once UniMamba is trained; plug the trained model into the web app; slides for the 30% evaluation.
 
 ---
@@ -802,6 +802,21 @@ so every later step was a no-op. The epoch-6 collapse check did not fire (it nee
 **~10.5 h of GPU quota spent on a dead model.** Do not resume from this last.pt. Next: inspect last.pt (loss scale,
 weight/BN magnitudes) before changing anything, add a dead-training stop (frozen metrics / fitness collapse / loss scale
 < 1), and test a short run (~15 epochs) before the next full run.
+
+### Run 5 diagnosed from its last.pt: stem BatchNorm blow-up → FP16 overflow → loss scale 4.5e-13 (2026-12-13)
+Inspected `ml/runs/unimamba_run5/last.zip` (the checkpoint) on CPU:
+- AMP loss scale **4.5e-13** (starts at 65536): every gradient rounded to zero in FP16, so training froze (100 identical
+  epochs). No non-finite weights, so the NaN guards never fired.
+- ResNet **layer1 BatchNorm scales γ grew 13×** (2.8 → 39–41; running var up to 20,550); every other stem layer stayed near
+  its ImageNet value. layer1 feeds the un-normalised enhancement decoder through a skip connection, and BN γ has no
+  weight decay, so the enhancement loss kept scaling those features up until FP16 overflowed. The drifting running
+  statistics also explain the train/val gap (training L1 ~0.1 while validation PSNR fell).
+- GradNorm's own Adam state exploded (m = 7e5) and its weights hit the bounds within 3 epochs (both runs 4 and 5).
+Fixes (commit below): stem BatchNorm frozen when pretrained (ImageNet statistics and scales, standard for detector
+fine-tuning; convolutions still train); GradNorm step 0.025 → 0.002; stop when the loss scale drops below 1, or when
+validation fitness stays below 60% of the best for 2 epochs (run 5 would have stopped at epoch 8 instead of running 10 h
+dead); a suspicious epoch does not overwrite last.pt; loss scale printed every epoch. Notebook: `MAX_HOURS` (1.5 h
+check first, then resume with 10.5). 45 ML tests pass; CPU smoke run OK. SDS text unaffected.
 
 ---
 

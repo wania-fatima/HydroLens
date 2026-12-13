@@ -84,6 +84,11 @@ def parse_args(argv=None):
     p.add_argument("--uncertainty", action="store_true", help="same as --weighting uncertainty (older notebooks)")
     p.add_argument("--gradnorm-alpha", type=float, default=1.5, help="GradNorm restoring force (paper: 0.12-3)")
     p.add_argument("--gradnorm-min", type=float, default=0.5, help="lowest GradNorm task weight (0.5-1.5 for two tasks)")
+    p.add_argument("--gradnorm-lr", type=float, default=0.002,
+                   help="GradNorm weight step size (0.025 moved the weights to their bounds within ~3 epochs)")
+    p.add_argument("--collapse-ratio", type=float, default=0.6,
+                   help="stop if validation fitness stays below this fraction of the best for --collapse-epochs epochs")
+    p.add_argument("--collapse-epochs", type=int, default=2)
     p.add_argument("--gradnorm-every", type=int, default=4,
                    help="update the GradNorm weights every N steps (each update costs two partial backward passes)")
     p.add_argument("--conflict-every", type=int, default=200, help="measure task-gradient cosine every N steps (0 = off)")
@@ -198,7 +203,7 @@ def main(argv=None):
     model.set_grad_checkpointing(a.grad_checkpoint)
     det_loss, enh_loss = DetectionLoss(model.nc), EnhancementLoss(vgg=not a.no_vgg).to(device)
     uw = UncertaintyWeighting(2).to(device) if a.weighting == "uncertainty" else None
-    gn = (GradNorm(2, alpha=a.gradnorm_alpha, w_min=a.gradnorm_min,
+    gn = (GradNorm(2, alpha=a.gradnorm_alpha, w_min=a.gradnorm_min, lr=a.gradnorm_lr,
                    start=a.warmup_iters // a.gradnorm_every).to(device)   # weights fixed at 1 during the LR warm-up
           if a.weighting == "gradnorm" else None)
     gn_layer, shared = model.gradnorm_layer(), model.shared_groups()
@@ -215,7 +220,7 @@ def main(argv=None):
 
     scaler = torch.amp.GradScaler("cuda", enabled=amp)
     ema = ModelEMA(model)
-    start, best, prev_map50 = 0, -1.0, 0.0
+    start, best, prev_map50, low_epochs = 0, -1.0, 0.0, 0
     last = a.out / "last.pt"
     if last.exists():
         ck = torch.load(last, map_location=device, weights_only=False)
@@ -306,6 +311,12 @@ def main(argv=None):
                 sums += torch.stack([d["box"], d["cls"], d["obj"], e["l1"], e["ssim"], e["vgg"],
                                      loss.detach()]).float().cpu()
                 n += 1
+                if i % 100 == 0 and amp and scaler.get_scale() < 1.0:
+                    # the loss scale starts at 65536 and halves on every overflowing step: below 1 the gradients
+                    # are being rounded to zero in FP16 and training has silently stopped (run 5: 4.5e-13)
+                    raise SystemExit(f"AMP loss scale fell to {scaler.get_scale():.3g} at epoch {epoch}, iter {i}: "
+                                     "repeated FP16 overflow, the model is diverging. Not saved; last.pt is from "
+                                     "the last good epoch.")
                 if i % 100 == 0:
                     print(f"  epoch {epoch} iter {i}/{iters} loss {loss.item():.3f} box {d['box'].item():.3f} "
                           f"cls {d['cls'].item():.3f} obj {d['obj'].item():.3f} l1 {e['l1'].item():.3f}", flush=True)
@@ -336,23 +347,27 @@ def main(argv=None):
             if not (model_finite(model) and model_finite(ema.ema)):
                 raise SystemExit(f"Non-finite weights or BatchNorm statistics after epoch {epoch}: not saved (last.pt "
                                  "is from the last good epoch). Rerun with a lower --lr.")
-            if do_det and prev_map50 >= 0.05 and v["map50"] == 0.0:
-                raise SystemExit(f"Detection mAP fell to 0 at epoch {epoch} (it was learning before): the model is "
-                                 "broken, so this epoch is not saved. last.pt is from the last good epoch.")
+            low_epochs = low_epochs + 1 if best > 0 and fitness < a.collapse_ratio * best else 0
+            if low_epochs >= a.collapse_epochs or (do_det and prev_map50 >= 0.05 and v["map50"] == 0.0):
+                raise SystemExit(f"Validation collapsed at epoch {epoch} (fitness {fitness:.3f}, best {best:.3f}): "
+                                 "the model is diverging, so this epoch is not saved. best.pt and last.pt are from "
+                                 "earlier epochs.")
             prev_map50 = v["map50"]
             ckpt = {"config": config, "tasks": a.tasks, "epoch": epoch, "metrics": v, "fitness": fitness}
             if fitness > best:
                 best = fitness
                 torch.save({**ckpt, "state_dict": ema.ema.state_dict()}, a.out / "best.pt")
-            torch.save({**ckpt, "state_dict": model.state_dict(), "ema": ema.ema.state_dict(),
-                        "ema_updates": ema.updates, "opt": opt.state_dict(), "scaler": scaler.state_dict(),
-                        "uw": uw.state_dict() if uw else None, "gn": gn.state_dict() if gn else None,
-                        "best_fitness": best}, a.out / "last.pt.tmp")
-            (a.out / "last.pt.tmp").replace(last)  # atomic: a disconnect mid-save cannot corrupt last.pt
+            if low_epochs == 0:   # a suspicious epoch does not replace the last good last.pt
+                torch.save({**ckpt, "state_dict": model.state_dict(), "ema": ema.ema.state_dict(),
+                            "ema_updates": ema.updates, "opt": opt.state_dict(), "scaler": scaler.state_dict(),
+                            "uw": uw.state_dict() if uw else None, "gn": gn.state_dict() if gn else None,
+                            "best_fitness": best}, a.out / "last.pt.tmp")
+                (a.out / "last.pt.tmp").replace(last)  # atomic: a disconnect mid-save cannot corrupt last.pt
             print(f"epoch {epoch}: loss {m[6]:.3f} | val mAP50 {v['map50']:.3f} mAP50-95 {v['map50_95']:.3f} "
                   f"| PSNR {v['psnr']:.2f} SSIM {v['ssim']:.3f} | fitness {fitness:.3f} (best {best:.3f}) "
                   f"| w_det {w[0]:.2f} w_enh {w[1]:.2f} | grad cos " + " ".join(f"{k} {c}" for k, c in zip(shared, cos))
-                  + (f" | skipped {skipped} non-finite steps" if skipped else "") + f" | {mins:.1f} min", flush=True)
+                  + (f" | skipped {skipped} non-finite steps" if skipped else "")
+                  + (f" | loss scale {scaler.get_scale():.0f}" if amp else "") + f" | {mins:.1f} min", flush=True)
             if a.max_hours and time.time() - t_start > a.max_hours * 3600 and epoch + 1 < a.epochs:
                 print(f"Stopping after {a.max_hours} h. Run the same command again to resume from last.pt.")
                 return

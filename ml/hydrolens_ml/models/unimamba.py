@@ -62,9 +62,16 @@ class ConvAct(nn.Sequential):
 
 
 class ResNetStem(nn.Module):
-    """The first three stages of torchvision's ResNet-18: features at 1/2, 1/4, 1/8 (64, 64, 128 ch)."""
+    """The first three stages of torchvision's ResNet-18: features at 1/2, 1/4, 1/8 (64, 64, 128 ch).
 
-    def __init__(self, pretrained: bool):
+    freeze_bn (default when pretrained): the BatchNorm layers keep their ImageNet statistics and scales (eval mode,
+    no gradient), as is standard when a detector fine-tunes a pretrained backbone; the convolutions still train.
+    Why: the enhancement decoder (no normalisation) reads these features through skip connections, and in Kaggle
+    run 5 the enhancement loss drove the layer1 BatchNorm scales from 2.8 to 41 (BatchNorm scales get no weight
+    decay); the activations grew until FP16 overflowed, the AMP loss scale fell to 4.5e-13 and training froze.
+    Frozen statistics also remove the train/eval gap from mixing 256 px enhancement crops and 640 px mosaics."""
+
+    def __init__(self, pretrained: bool, freeze_bn: bool | None = None):
         super().__init__()
         from torchvision.models import ResNet18_Weights, resnet18
 
@@ -74,6 +81,21 @@ class ResNetStem(nn.Module):
         self.s8 = r.layer2
         self.register_buffer("mean", torch.tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1), persistent=False)
         self.register_buffer("std", torch.tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1), persistent=False)
+        self.freeze_bn = pretrained if freeze_bn is None else freeze_bn
+        if self.freeze_bn:
+            for m in self.modules():
+                if isinstance(m, nn.BatchNorm2d):
+                    m.eval()
+                    for p in m.parameters():
+                        p.requires_grad_(False)
+
+    def train(self, mode: bool = True):
+        super().train(mode)
+        if self.freeze_bn:
+            for m in self.modules():
+                if isinstance(m, nn.BatchNorm2d):
+                    m.eval()
+        return self
 
     def forward(self, x):
         e1 = self.s2((x - self.mean) / self.std)
@@ -225,10 +247,11 @@ class UniMamba(nn.Module):
     """
 
     def __init__(self, nc: int = 4, pretrained: bool = True, mamba: int = 2, depths=(2, 2), neck: int = 96,
-                 skips: bool = True, scan: str = "cross4", d_state: int | None = None):
+                 skips: bool = True, scan: str = "cross4", d_state: int | None = None,
+                 freeze_stem_bn: bool | None = None):
         super().__init__()
         self.nc = nc
-        self.stem = ResNetStem(pretrained)
+        self.stem = ResNetStem(pretrained, freeze_stem_bn)
         self.stage4 = MambaStage(128, 192, depths[0], mamba, scan, d_state)
         self.stage5 = MambaStage(192, 384, depths[1], mamba, scan, d_state)
         self.decoder = EnhancementDecoder(skips=skips)
