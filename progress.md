@@ -27,7 +27,7 @@ session (newest entries at the bottom of each phase; the **Current status** box 
 send the results cell. Click through
 Upload → Result (try Before / After) → Compare → Export, and Batch Processing, at http://localhost:3000.
 **Next action (user):** run notebook 03 step 3 (UniMamba training) on Kaggle and send the results cell.
-**Next action (user):** rerun notebook 03 step 3 from scratch (run 4 stopped at epoch 5, fixed 2026-12-12); take `docs/supervisor_brief.md` to the supervisor.
+**Next action (user):** rerun notebook 03 step 3 from scratch (run 5 froze at epoch 7, 2026-12-13: diagnosis pending, send the run's last.pt + log.csv); take `docs/supervisor_brief.md` to the supervisor.
 **Next action (Claude):** Phase 3 evaluation once UniMamba is trained; plug the trained model into the web app; slides for the 30% evaluation.
 
 ---
@@ -775,6 +775,18 @@ Predictor interface with the placeholder. Modules 4-8 (except baseline results) 
   FP16, FP32, GIF, IP, SDK, SQL, XSS). "CI" avoided (it means Communications Interface in the abbreviations).
 - Figures also saved in `FYP FINAL DOCXS/SDS v3 figures/`. Builder: scratchpad `build_v3.py` + `v3content.py`
   (session scratchpad, not kept). Screenshots taken from `dev` run locally on SQLite (ports 8010/5180).
+
+### Training run 5: no crash, but the model died at epoch 7 and froze (2026-12-13)
+Kaggle Version #5 (commit 3747d29, all fixes in): ran the full 10.5 h, 108/120 epochs. Epoch 0 was the best start so
+far (PSNR 18.0 dB, mAP 0.11); mAP rose to 0.29 by epoch 5 (best.pt, fitness 0.458), but val PSNR fell again
+(18.0 → 16.2 → 15.1 → 13.2 → 10.5 dB) while the *training* L1 stayed low (~0.1), i.e. a train/val gap. At epoch 7–8 the
+model broke (PSNR 4, mAP 0.06), and from epoch 11 to 107 every validation number was identical (PSNR 6.31 = black
+output, mAP 0) and the gradient cosine was exactly 0.0: gradients were zero and the weights stopped changing. Most likely
+the AMP loss scale collapsed to 0 after repeated overflow (GradScaler halves it on every inf gradient and 0 × 2 stays 0),
+so every later step was a no-op. The epoch-6 collapse check did not fire (it needed mAP exactly 0 right after ≥ 0.05).
+**~10.5 h of GPU quota spent on a dead model.** Do not resume from this last.pt. Next: inspect last.pt (loss scale,
+weight/BN magnitudes) before changing anything, add a dead-training stop (frozen metrics / fitness collapse / loss scale
+< 1), and test a short run (~15 epochs) before the next full run.
 
 ---
 
