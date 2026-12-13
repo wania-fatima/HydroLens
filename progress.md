@@ -776,6 +776,21 @@ Predictor interface with the placeholder. Modules 4-8 (except baseline results) 
 - Figures also saved in `FYP FINAL DOCXS/SDS v3 figures/`. Builder: scratchpad `build_v3.py` + `v3content.py`
   (session scratchpad, not kept). Screenshots taken from `dev` run locally on SQLite (ports 8010/5180).
 
+### SDS v3.1: review fixes (2026-12-13)
+`FYP FINAL DOCXS/HydroLens_SDS_Chapter3-5 (v3.1).docx` (+ preview PDF, 57 pages); v3 left untouched.
+- Table 4.8 baseline row "without NMS" + note that NMS adds ~0.5 ms; Table 4.10 account-enumeration row is now
+  "On sign-in, ..." with requirement "–" (registration does reveal a taken email; SEC-2 is stored passwords);
+  Table 4.5 YOLOv8s "80 epochs (log kept for epochs 1–56)" (it did finish 80).
+- REL-3 (SRS: completed results survive restart) no longer used for queue recovery: removed from Table 3.2, 3.3.4,
+  Test 5.9 #5 and the Ch 5 summary; kept for the database volume (Table 4.12). Fig 4.4 text: "Ready" = Uploaded state.
+- References rebuilt (28): Galdran corrected (JVCIR 2015) and moved to journals, YOLOv10n paper removed, D2Mamba moved
+  to conference papers, added SSIM, UIQM, UCIQE, gray-world, FPN, PAN, focal loss, DIoU/CIoU, U-Net, VGG; all
+  citations in Ch 3 renumbered, new ones cited in Ch 4. Still uncited here: [1] Szeliski, [2] Galdran, [4], [5],
+  [11] (related work for Ch 1-2 of the full report).
+- Abbreviations: removed unused HI, MIME, ROV, SMS, UX, CNN, LR, TAL; added FK, PK, RGB, TLS.
+- Abstract rewritten (design + first increment, current numbers). Roll numbers confirmed correct by the user.
+- Not changed (advice): keep PER-2 at 78.7% (76% would be below published YOLOv8 78.3% on URPC2020); no SRS edit for "Ready".
+
 ### Training run 5: no crash, but the model died at epoch 7 and froze (2026-12-13)
 Kaggle Version #5 (commit 3747d29, all fixes in): ran the full 10.5 h, 108/120 epochs. Epoch 0 was the best start so
 far (PSNR 18.0 dB, mAP 0.11); mAP rose to 0.29 by epoch 5 (best.pt, fitness 0.458), but val PSNR fell again
