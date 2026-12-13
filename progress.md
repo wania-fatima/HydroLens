@@ -832,6 +832,13 @@ largest activation gradient 0.1, no spikes, so the overflow comes from FP16 arit
 Fix: both losses now run in FP32 (outputs cast, autocast off: box areas, SSIM variances, VGG features), and every
 overflow step prints which weights got inf/NaN gradients (first 20), so the next run names the culprit if any remain.
 
+### Run 7 (1 h check, commit a16b983): healthy, 9 epochs, ready to resume (2026-12-14)
+FP32 losses fixed the FP16 overflow: loss scale 65536-131072 the whole run (one normal back-off at epoch 6, head.box.weight).
+Epoch 0 -> 8: mAP50 0.143 -> 0.400, PSNR 18.31 -> 20.90 dB (best 21.03 at epoch 7), SSIM 0.789 -> 0.878, fitness 0.507 ->
+0.729 (best.pt = epoch 8). Stem BN gamma 0.73-0.75 throughout. 7.2 min/epoch -> ~13.3 h for the remaining 111 epochs
+(10.5 h session + ~3 h). GradNorm at its bounds since epoch 4 (w_det 0.50, w_enh 1.50) while mAP still rises: to be checked
+around epoch 30. Next: resume with this version's output as input, MAX_HOURS 10.5.
+
 ---
 
 ## Documents
