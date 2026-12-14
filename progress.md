@@ -839,6 +839,15 @@ Epoch 0 -> 8: mAP50 0.143 -> 0.400, PSNR 18.31 -> 20.90 dB (best 21.03 at epoch 
 (10.5 h session + ~3 h). GradNorm at its bounds since epoch 4 (w_det 0.50, w_enh 1.50) while mAP still rises: to be checked
 around epoch 30. Next: resume with this version's output as input, MAX_HOURS 10.5.
 
+### Run 7, session 2 (10.5 h): epochs 9-85, stable; best fitness 0.838 at epoch 81 (2026-12-14)
+No instability in 77 epochs: loss scale 65536-131072, ~1 normal FP16 back-off per 5 epochs (always head.box.weight), stem BN
+gamma 0.69-0.73. Validation (EMA): mAP50 0.400 -> 0.538 (mAP50-95 0.290), PSNR 20.90 -> 21.83 dB (plateau ~21.85 since
+epoch 45), SSIM 0.901. 8.2 min/epoch. GradNorm pinned at w_det 0.50 / w_enh 1.50 for the whole session (since epoch 4) while
+the task-gradient cosines stay ~0 (no conflict): detection is under-weighted 3:1 and is the gap to the target (mAP50 0.78;
+PSNR target 22 dB nearly met). Already above the FUnIE->YOLOv8s cascade (0.427) with fewer parameters, below plain YOLOv8s
+on raw images (0.787). Remaining: epochs 86-119 (~4.7 h; mosaic off for the last 10), then automatic test-set scoring.
+Decision for after the run: detection-weighting experiment (fixed weights, BO-10b ablation) vs. accepting the result.
+
 ---
 
 ## Documents
