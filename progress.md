@@ -1014,3 +1014,40 @@ Fine-tuning from best.pt needs a new `--init` option (train_unimamba.py only res
   Real test photos for the demo copied to Downloads/HydroLens demo files/5_real_underwater_photos.
   Note: detections at 0.25-0.40 include some false positives on dark rock holes; raise MODEL_CONF if wanted.
   CI fix: ml/tests/test_cascade.py imported yaml before skipping without ultralytics (CI's CPU job has no PyYAML -> collection error). Clean CI-like venv: 43 passed, 3 skipped.
+
+### Completeness audit against the SRS (2026-12-26)
+Done: BO-1, BO-2/PER-1 (22.31 dB / 0.899), BO-4/PER-3 (7.07 M, 85.4 FPS), BO-5, BO-6, SI-1..SI-5, all web modules,
+REL-2..REL-4, USE-1, USE-2, SEC-1..SEC-5, SEC-7, POR-3 (CPU serving), BO-9 partly (vs the plain cascade).
+Not done yet:
+- BO-3/PER-2: mAP@0.5 0.567 vs 0.787 (fine-tune step 3b running).
+- PER-4: the fine-tuned cascade (`funie_then_yolo_ft`, notebook step B) was never run; it may beat 0.567.
+- Final comparison table: baseline detection rows missing on Kaggle (`eval_detection not found`).
+- BO-10 ablations (a) separate backbones, (b) weighting fixed/uncertainty vs GradNorm, (c) no skips: not run.
+- BO-11 failure cases: not done (can run locally on CPU, datasets are on the laptop).
+- REL-1 (100-image run), REL-5 with the real model, PER-5/PER-7 measurements, POR-2 browsers: not measured.
+- SEC-6 HTTPS: nginx serves port 80 only.
+- POR-1 deployment guide (30 min), USE-3 user test (5 people): not done.
+- Final report chapters (implementation, results, testing), dev -> main release.
+- 2026-12-26: laptop-side SRS items (not committed yet):
+  - **BO-11 failure cases** `ml/scripts/failure_cases.py` -> `docs/failure_cases.md` (+ figures in docs/figures/).
+    Reproduces the Kaggle test PSNR exactly (22.31 dB). Detection gap = small objects: recall 0.34 under 32 px
+    (62% of test objects) vs 0.74 medium / 0.84 large; crowded images (>15 objects) 0.38; species confusion rare
+    (12 misses, 26 wrong boxes); 96% of wrong boxes are on background. Enhancement: dark scenes stay too dark
+    (darkest third 21.5 vs 22.7 dB), strong casts only partly removed, 8/90 below the raw input.
+  - **NFR checks** `backend/scripts/nfr_check.py` -> `docs/nfr_results.md`: REL-1 100/100, PER-7 0 failed requests
+    (5 users), model 635 ms/image on CPU, REL-5 regenerated PNG pixel-identical.
+  - **SEC-6 HTTPS**: nginx template (`docker/nginx.conf.template`), self-signed cert made on first start
+    (`docker/gen-cert.sh`, certs volume), http:3000 -> https:3443 redirect, HSTS, `COOKIE_SECURE=true`; TLS 1.3 and
+    login/refresh over HTTPS checked. `.gitattributes` keeps *.sh / *.template LF.
+  - **POR-1** `docs/deployment_guide.md`; README Docker section; `.env.example` MODEL_BACKEND=unimamba.
+  - Open: POR-2 (Edge/Firefox by hand), USE-3 user test, POR-1 timing, model weights need a download location
+    for new deployers (not in git).
+- 2026-12-26: detection fine-tune (`unimamba_ft_det`, fixed w_det 1.5 / w_enh 0.5, LR 5e-5) through epoch 16 of 30:
+  val mAP50 0.498-0.528 (best fitness 0.826 at epochs 3/5/8), never back to run 7's 0.539; PSNR drifting down
+  21.80 -> 21.43. Not better than run 7 best.pt (fitness 0.838) -> recommended stopping it to save GPU hours for
+  the fine-tuned cascade baseline (PER-4). Negative result for the report: more detection weight does not close
+  the gap, consistent with the failure analysis (small objects, resolution-limited, not loss-balance-limited).
+  Web app keeps run 7 best.pt.
+- 2026-12-26: fine-tune stopped by the user (not better than run 7). Next on Kaggle: Step B fair cascade
+  (`train_cascade_yolo`, cell already in notebook 03, RUN_FAIR_CASCADE=True) -> row `funie_then_yolo_ft` (PER-4).
+  Copy of the cell in Downloads/"Kaggle cell - Step B fair cascade baseline.txt".

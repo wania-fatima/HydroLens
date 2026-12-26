@@ -1,4 +1,5 @@
 # Run from the repo root:  docker compose -f docker/docker-compose.yml --env-file backend/.env up --build
+# Then open https://localhost:3443 (http://localhost:3000 redirects there).
 services:
   db:
     image: postgres:16-alpine
@@ -17,6 +18,7 @@ services:
     environment:
       DATABASE_URL: postgresql://${POSTGRES_USER:-hydrolens}:${POSTGRES_PASSWORD:-hydrolens}@db:5432/${POSTGRES_DB:-hydrolens_db}
       JWT_SECRET: ${JWT_SECRET:?set JWT_SECRET in backend/.env}
+      COOKIE_SECURE: "true"   # the site is served over HTTPS only (SEC-6)
       MODEL_BACKEND: ${MODEL_BACKEND:-unimamba}   # "stub" = gray-world placeholder without the model
     volumes: [storage:/app/storage]
     depends_on: { db: { condition: service_healthy } }
@@ -27,8 +29,12 @@ services:
   frontend:
     build: { context: .., dockerfile: docker/frontend.Dockerfile }
     depends_on: [backend]
-    ports: ["3000:80"]
+    environment:
+      HTTPS_PORT: ${HTTPS_PORT:-3443}   # must match the host port below (http on 3000 redirects there)
+    volumes: [certs:/etc/nginx/certs]
+    ports: ["3000:80", "${HTTPS_PORT:-3443}:443"]
 
 volumes:
   pgdata:
   storage:
+  certs:

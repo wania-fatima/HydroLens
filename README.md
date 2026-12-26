@@ -12,7 +12,7 @@ backend/   FastAPI + SQLAlchemy + Alembic (REST API, auth, uploads, queue)
 frontend/  React 18 + Vite
 ml/        hydrolens_ml package (datasets, models), scripts/, notebooks/ (Colab training)
 docker/    Dockerfiles, nginx, docker-compose (PostgreSQL + backend + frontend)
-docs/      api_contract.md (model <-> web contract)
+docs/      deployment_guide.md, api_contract.md, data_retention.md, failure_cases.md
 ```
 
 ## Local setup (Windows)
@@ -69,9 +69,12 @@ Evaluation protocol (same for every model, so results are comparable):
 Scripts (run from `ml/`): `scripts.train_funie`, `scripts.eval_enhancement`, `scripts.train_yolo`,
 `scripts.eval_detection` (YOLO alone vs FUnIE-GAN → YOLO cascade). Metrics live in `hydrolens_ml/metrics.py`.
 
-## Docker
+## Docker (the whole system, with the trained model)
+
+Step-by-step guide for a new machine or a server: [docs/deployment_guide.md](docs/deployment_guide.md).
 
 ```powershell
-docker compose -f docker/docker-compose.yml --env-file backend/.env up --build
-# frontend http://localhost:3000, API http://localhost:8000
+# needs backend/models/unimamba_best.pt (the trained model, not in git) and backend/.env
+docker compose -f docker/docker-compose.yml --env-file backend/.env up -d --build
+# website https://localhost:3443 (http://localhost:3000 redirects; self-signed certificate), API docs http://localhost:8000/docs
 ```
