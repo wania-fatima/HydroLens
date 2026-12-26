@@ -34,6 +34,13 @@ Ablations (BO-10 / FE-8.2), each a separate run with its own --out:
   (b) multi-task loss weighting:     --weighting fixed / uncertainty / gradnorm
   (c) decoder skip connections:      --no-skips
 
+Fine-tuning (--init best.pt): starts a NEW run in --out from the weights of an earlier best.pt (its EMA weights),
+with a fresh optimiser and LR schedule; the model design is taken from that checkpoint, so DESIGN_FLAGS are not
+needed. Used for the detection fine-tune after run 7, where GradNorm kept w_det at its 0.5 floor all run:
+    python -m scripts.train_unimamba --init runs/unimamba/best.pt --out runs/unimamba_ft_det --epochs 30 \
+        --weighting fixed --w-det 1.5 --w-enh 0.5 --lr 5e-5 --warmup-iters 300
+If <out>/last.pt exists, --init is ignored and the fine-tune itself resumes.
+
 Resumable: if <out>/last.pt exists, training continues from it. --max-hours stops cleanly after the epoch
 that crosses the limit (Kaggle sessions end at 12 h). Outputs: last.pt, best.pt, log.csv, samples/.
 """
@@ -109,6 +116,8 @@ def parse_args(argv=None):
                    help="detection loader workers (the enhancement loader gets half). Mosaic needs 4 URPC images per "
                         "sample, so with 2 workers the GPU waited for data (~2 s per step on Kaggle instead of ~0.8)")
     p.add_argument("--limit", type=int, default=0, help="use only N images of each set (smoke test)")
+    p.add_argument("--init", type=Path, default=None,
+                   help="fine-tune: start from this best.pt/last.pt's weights (fresh optimiser, design from the checkpoint)")
     p.add_argument("--max-hours", type=float, default=None)
     p.add_argument("--no-amp", action="store_true")
     a = p.parse_args(argv)
@@ -183,6 +192,23 @@ def forever(loader):
         yield from loader
 
 
+def build_model(a, device: str = "cpu"):
+    """The UniMamba to train and its design. With --init (and no last.pt to resume in --out) the design and weights
+    come from that checkpoint: best.pt stores the EMA weights, which are the ones that were validated."""
+    config = {"nc": len(paths.SPECIES), "mamba": a.mamba, "depths": list(a.depths), "skips": not a.no_skips,
+              "scan": a.scan, "d_state": a.d_state, "decoder_norm": True}
+    init_ck = None
+    if a.init and not (a.out / "last.pt").exists():
+        init_ck = torch.load(a.init, map_location="cpu", weights_only=False)
+        config = dict(init_ck["config"])
+    model = UniMamba(**config, pretrained=not a.no_pretrained and init_ck is None).to(device)
+    if init_ck is not None:
+        model.load_state_dict(init_ck["state_dict"])
+        print(f"Fine-tuning from {a.init} (epoch {init_ck.get('epoch')}, fitness {init_ck.get('fitness', 0):.4f}), "
+              f"design {config}", flush=True)
+    return model, config
+
+
 def main(argv=None):
     a = parse_args(argv)
     a.out.mkdir(parents=True, exist_ok=True)
@@ -210,9 +236,7 @@ def main(argv=None):
     enh_val_dl = DataLoader(enh_val, 8, num_workers=a.workers)
     iters = len(det_dl)  # one epoch = one pass over URPC train, for every variant (same training length)
 
-    config = {"nc": len(paths.SPECIES), "mamba": a.mamba, "depths": list(a.depths), "skips": not a.no_skips,
-              "scan": a.scan, "d_state": a.d_state, "decoder_norm": True}
-    model = UniMamba(**config, pretrained=not a.no_pretrained).to(device)
+    model, config = build_model(a, device)
     model.set_grad_checkpointing(a.grad_checkpoint)
     det_loss, enh_loss = DetectionLoss(model.nc), EnhancementLoss(vgg=not a.no_vgg).to(device)
     uw = UncertaintyWeighting(2).to(device) if a.weighting == "uncertainty" else None

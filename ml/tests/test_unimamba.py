@@ -328,3 +328,21 @@ def test_decoder_normalises_backbone_features():
     torch.nn.init.normal_(d.out.weight, std=0.1)
     a, b = d(img, *feats), d(img, feats[0], feats[1] * 13, *feats[2:])
     assert torch.allclose(a, b, atol=1e-5)
+
+
+def test_init_fine_tune_takes_design_and_weights_from_the_checkpoint(tmp_path):
+    from scripts.train_unimamba import build_model, parse_args
+    src = UniMamba(nc=4, depths=(1, 1), scan="alt2", pretrained=False, decoder_norm=True)
+    cfg = {"nc": 4, "mamba": 2, "depths": [1, 1], "skips": True, "scan": "alt2", "d_state": None, "decoder_norm": True}
+    torch.save({"config": cfg, "epoch": 81, "fitness": 0.838, "state_dict": src.state_dict()}, tmp_path / "best.pt")
+    # the command line asks for another design (cross4, depths 2 2): the checkpoint's design wins
+    a = parse_args(["--init", str(tmp_path / "best.pt"), "--out", str(tmp_path / "ft"), "--no-pretrained"])
+    model, config = build_model(a)
+    assert config == cfg
+    for (k, v), w in zip(src.state_dict().items(), model.state_dict().values()):
+        assert torch.equal(v, w), k
+    # once the fine-tune has its own last.pt, --init is ignored (the run resumes from last.pt instead)
+    (tmp_path / "ft").mkdir()
+    (tmp_path / "ft" / "last.pt").write_bytes(b"")
+    _, config = build_model(a)
+    assert config["scan"] == "cross4" and config["depths"] == [2, 2]
