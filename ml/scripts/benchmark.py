@@ -9,22 +9,28 @@ learned, so untrained weights give the real numbers. Trained YOLO weights (--yol
 the "+ NMS" rows, because NMS time depends on how many boxes the detector keeps.
 
 Rows:
-  funie_gan          FUnIE-GAN generator, the enhancement stage of the baseline
-  yolov8s            YOLOv8s network (fused), without NMS, the detection stage of the baseline
-  two_stage          FUnIE-GAN, then YOLOv8s on its output: the baseline UniMamba must beat (PER-4)
-  ... + NMS          the same with NMS (only with --yolo)
-  mamba_planned      only the Mamba (SS2D) blocks that UniMamba plans at 1/16 and 1/32 resolution
-  mamba_if_at_1/8    the same blocks plus Mamba at 1/8 resolution: shows why the design avoids that
+  funie_gan                  FUnIE-GAN generator, the enhancement stage of the baseline
+  yolov8s                    YOLOv8s network (fused), without NMS, the detection stage of the baseline
+  two_stage                  FUnIE-GAN, then YOLOv8s on its output: the baseline UniMamba must beat (PER-4)
+  ... + NMS                  the same with NMS (only with --yolo)
+  mamba1_planned (old scan)  the SS2D blocks planned at 1/16 and 1/32 with the original Mamba-1 selective
+                             scan: 370 ms on a T4 (2026-12-03), the reason for Mamba-2. --skip-mamba1 drops it
+  mamba2_planned             the same blocks with the chunked Mamba-2 (SSD) scan
+  mamba2_if_at_1/8           the same plus Mamba at 1/8 resolution: shows why the design avoids that
+  unimamba                   the whole UniMamba: enhanced image + detection outputs, without NMS
+  unimamba + NMS             the same with box decoding and NMS (the full PER-3 path)
+  ... (compiled)             the same after torch.compile (--compile, GPU only): fuses the small Mamba-2 ops
+                             and replays them as a CUDA graph; how UniMamba is meant to be deployed. The
+                             baselines get compiled rows too, so the comparison is like for like (PER-4)
 
-The two mamba rows are NOT UniMamba. They time the one part whose speed is unknown (our pure-PyTorch
-scan) so the 65 FPS budget of PER-3 can be checked before the model is built. If they alone use most
-of the 15.4 ms budget, the design must change (fewer blocks, smaller d_state, or the CUDA kernels).
+The mamba rows are only the Mamba blocks; the unimamba rows are the full model PER-3 is about.
 
 Writes results.json and results.md.
 """
 from __future__ import annotations
 
 import argparse
+import gc
 import json
 import platform
 import time
@@ -35,8 +41,11 @@ import torch
 import torch.nn as nn
 
 from hydrolens_ml import paths
-from hydrolens_ml.models.backbone.mamba import MAMBA_BACKEND, make_mamba
+from hydrolens_ml.models.backbone.mamba import MAMBA_BACKEND
+from hydrolens_ml.models.backbone.mamba2 import MAMBA2_BACKEND
+from hydrolens_ml.models.backbone.ss2d import SS2DBlock
 from hydrolens_ml.models.enhancement.funie_gan import FUnIEGenerator
+from hydrolens_ml.models.unimamba import UniMamba, compile_for_inference, postprocess
 
 TARGET_FPS = 65  # PER-3 / BO-4
 TARGET_PARAMS_M = 12
@@ -72,41 +81,15 @@ def time_fn(fn, x, warmup: int, runs: int, device: str) -> float:
 
 
 # ---------------------------------------------------------------- Mamba cost probe
-class SS2DProbe(nn.Module):
-    """Cost stand-in for one VMamba SS2D block on a (B, C, H, W) feature map.
-
-    The map is flattened in four scan orders (row by row, column by column, and both reversed), the
-    Mamba layer runs over all four at once, the four outputs are put back in place and summed, and an
-    MLP follows. This does the same amount of scanning as SS2D, which is what decides the speed.
-    """
-
-    def __init__(self, dim: int, d_state: int = 16):
-        super().__init__()
-        self.norm1, self.norm2 = nn.LayerNorm(dim), nn.LayerNorm(dim)
-        self.mamba = make_mamba(dim, d_state=d_state)
-        self.mlp = nn.Sequential(nn.Linear(dim, 4 * dim), nn.GELU(), nn.Linear(4 * dim, dim))
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        b, c, h, w = x.shape
-        t = x.permute(0, 2, 3, 1)                                  # B H W C
-        rows = t.reshape(b, h * w, c)                              # row-major order
-        cols = t.transpose(1, 2).reshape(b, h * w, c)              # column-major order
-        y = self.mamba(self.norm1(torch.cat([rows, cols, rows.flip(1), cols.flip(1)], 0)))
-        y_r, y_c, y_rr, y_cr = y.chunk(4, 0)
-        y_cols = (y_c + y_cr.flip(1)).reshape(b, w, h, c).transpose(1, 2).reshape(b, h * w, c)
-        out = rows + y_r + y_rr.flip(1) + y_cols
-        out = out + self.mlp(self.norm2(out))
-        return out.reshape(b, h, w, c).permute(0, 3, 1, 2)
-
-
 class MambaProbe(nn.Module):
     """The SS2D blocks of a backbone, one group per stage; forward takes one feature map per stage."""
 
-    def __init__(self, stages: list[tuple[int, int, int]]):
+    def __init__(self, stages: list[tuple[int, int, int]], mamba: int = 2, mlp_ratio: float = 2.0):
         super().__init__()
         self.stages = stages
-        self.blocks = nn.ModuleList(nn.Sequential(*[SS2DProbe(dim) for _ in range(depth)])
-                                    for _, dim, depth in stages)
+        self.blocks = nn.ModuleList(
+            nn.Sequential(*[SS2DBlock(dim, mamba=mamba, mlp_ratio=mlp_ratio) for _ in range(depth)])
+            for _, dim, depth in stages)
 
     def make_inputs(self, imgsz: int, device: str, dtype: torch.dtype) -> list[torch.Tensor]:
         return [torch.randn(1, dim, imgsz // s, imgsz // s, device=device, dtype=dtype)
@@ -131,6 +114,15 @@ def load_yolo(weights: Path | None):
 def nms(pred, conf: float = 0.25, iou: float = 0.6):
     from ultralytics.utils.nms import non_max_suppression
     return non_max_suppression(pred, conf_thres=conf, iou_thres=iou)
+
+
+# Candidate faster UniMamba designs (--variants). The default is scan=cross4, d_state=64, depths=(2, 2).
+VARIANTS = {
+    "alt2": {"scan": "alt2"},                                  # 2 scan orders per block instead of 4
+    "alt2_ds32": {"scan": "alt2", "d_state": 32},              # + half the SSM state size
+    "cross4_ds32": {"d_state": 32},                            # only the smaller state
+    "alt2_d12": {"scan": "alt2", "depths": (1, 2)},            # + one block fewer at 1/16 (the longest scan)
+}
 
 
 def run(a: argparse.Namespace) -> dict:
@@ -173,16 +165,63 @@ def run(a: argparse.Namespace) -> dict:
             add("yolov8s + NMS", lambda x: nms(yolo(x)), img, count_params(yolo), "trained weights")
             add("two_stage + NMS", lambda x: nms(two_stage(x)), img, both, "trained weights")
 
-    for name, stages in (("mamba_planned", PLANNED_MAMBA_STAGES), ("mamba_if_at_1/8", MAMBA_AT_EIGHTH)):
-        probe = MambaProbe(stages).to(device, dtype).eval()
+    probes = [("mamba2_planned", PLANNED_MAMBA_STAGES, 2, 2.0), ("mamba2_if_at_1/8", MAMBA_AT_EIGHTH, 2, 2.0)]
+    if not a.skip_mamba1:  # the old Mamba-1 scan, kept as the "before" row (slow: ~370 ms on a T4)
+        probes.insert(0, ("mamba1_planned (old scan)", PLANNED_MAMBA_STAGES, 1, 4.0))
+    for name, stages, version, ratio in probes:
+        probe = MambaProbe(stages, mamba=version, mlp_ratio=ratio).to(device, dtype).eval()
         desc = ", ".join(f"1/{s}: {d}ch x{n}" for s, d, n in stages)
         add(name, probe, probe.make_inputs(a.imgsz, device, dtype), count_params(probe),
-            f"SS2D blocks only ({desc})")
+            f"SS2D blocks only, Mamba-{version} ({desc})")
+
+    if a.unimamba:
+        from hydrolens_ml.evaluation import load_unimamba
+        um = load_unimamba(a.unimamba, "cpu")
+    else:
+        um = UniMamba(pretrained=False).eval()
+    um = um.to(device, dtype)
+    note = "trained weights" if a.unimamba else "untrained weights"
+    add("unimamba", lambda x: um(x), img, count_params(um), f"enhance + detect, no NMS, {note}")
+    add("unimamba + NMS", lambda x: postprocess(um(x)["det"]), img, count_params(um),
+        f"enhance + detect + NMS, {note}")
+    if a.compile and gpu:
+        print("  compiling UniMamba (a few minutes) ...", flush=True)
+        umc = compile_for_inference(um)
+        add("unimamba (compiled)", lambda x: umc(x), img, count_params(um), f"torch.compile, no NMS, {note}")
+        add("unimamba + NMS (compiled)", lambda x: postprocess(umc(x)["det"]), img, count_params(um),
+            f"torch.compile + NMS, {note}")
+        for v in a.variants or []:   # faster UniMamba designs, untrained (speed does not depend on weights)
+            cfg = VARIANTS[v]
+            vm = UniMamba(pretrained=False, **cfg).eval().to(device, dtype)
+            print(f"  compiling UniMamba variant {v} ...", flush=True)
+            vmc = compile_for_inference(vm)
+            desc = ", ".join(f"{k}={val}" for k, val in cfg.items())
+            add(f"unimamba[{v}] (compiled)", lambda x: vmc(x), img, count_params(vm), f"torch.compile, no NMS, {desc}")
+            add(f"unimamba[{v}] + NMS (compiled)", lambda x: postprocess(vmc(x)["det"]), img, count_params(vm),
+                f"torch.compile + NMS, {desc}")
+            vm = vmc = None   # free each compiled variant before the next: after ~7 compiles the Kaggle kernel died
+            torch._dynamo.reset()
+            gc.collect()
+            torch.cuda.empty_cache()
+        # the baselines compiled the same way, so the PER-4 speed comparison is like for like
+        print("  compiling the baselines ...", flush=True)
+        try:
+            fc = compile_for_inference(funie)
+            add("funie_gan (compiled)", lambda x: fc(x * 2 - 1), img, count_params(funie), "torch.compile")
+            if yolo is not None:
+                yc = compile_for_inference(yolo)
+                tsc = lambda x: yc((fc(x * 2 - 1) + 1) / 2)  # noqa: E731
+                add("yolov8s (compiled)", lambda x: yc(x), img, count_params(yolo), "torch.compile, no NMS")
+                add("two_stage (compiled)", tsc, img, both, "torch.compile, no NMS")
+                if a.yolo:
+                    add("two_stage + NMS (compiled)", lambda x: nms(tsc(x)), img, both, "torch.compile, trained weights")
+        except Exception as e:  # noqa: BLE001  (a baseline that does not compile must not lose the other rows)
+            print(f"  compiling a baseline failed ({type(e).__name__}: {str(e)[:120]}); rows skipped", flush=True)
 
     return {
         "date": datetime.now().isoformat(timespec="seconds"),
         "device": torch.cuda.get_device_name(0) if gpu else f"CPU ({platform.processor() or platform.machine()})",
-        "precision": "fp16" if gpu else "fp32", "torch": torch.__version__, "mamba_backend": MAMBA_BACKEND,
+        "precision": "fp16" if gpu else "fp32", "torch": torch.__version__, "mamba_backend": f"Mamba-1: {MAMBA_BACKEND}; Mamba-2: {MAMBA2_BACKEND}",
         "imgsz": a.imgsz, "batch": 1, "warmup": warmup, "runs": runs,
         "yolo_weights": str(a.yolo) if a.yolo else None, "rows": rows,
     }
@@ -203,7 +242,8 @@ def to_markdown(r: dict) -> str:
         lines.append(f"| {row['model']} | {row['params_m']:.2f} | {row['ms']:.2f} | {row['fps']:.1f} | "
                      f"{row['budget_pct']}% |{mem} {row['note']} |")
     lines += ["", f"PER-3 target for the whole UniMamba: under {TARGET_PARAMS_M}M parameters and over {TARGET_FPS} FPS "
-              f"(under {BUDGET_MS:.1f} ms per image). The mamba rows are only the Mamba blocks, not the full model."]
+              f"(under {BUDGET_MS:.1f} ms per image), measured by the unimamba + NMS row. The mamba rows are only "
+              "the Mamba blocks."]
     if not gpu:
         lines.append("CPU run: use these numbers to check the script and for POR-3 only. "
                      "PER-3 is measured on a T4 GPU.")
@@ -218,6 +258,12 @@ def main(argv: list[str] | None = None) -> dict:
     p.add_argument("--warmup", type=int, help="untimed runs (default: 50 on GPU, 3 on CPU)")
     p.add_argument("--runs", type=int, help="timed runs (default: 500 on GPU, 10 on CPU)")
     p.add_argument("--cpu", action="store_true", help="time on CPU even if a GPU is present (POR-3)")
+    p.add_argument("--unimamba", type=Path, help="trained UniMamba best.pt (else untrained: same speed, "
+                   "but NMS time depends on how many boxes a trained model keeps)")
+    p.add_argument("--compile", action="store_true", help="also time UniMamba after torch.compile (GPU)")
+    p.add_argument("--skip-mamba1", action="store_true", help="leave out the slow old Mamba-1 row")
+    p.add_argument("--variants", nargs="*", choices=sorted(VARIANTS),
+                   help="also time these faster UniMamba designs, compiled (needs --compile and a GPU)")
     a = p.parse_args(argv)
     if a.imgsz % 32:
         p.error("--imgsz must be a multiple of 32")

@@ -1,9 +1,9 @@
 """Model serving layer.
 
-The backend only talks to `Predictor`. Phase 0 ships a `StubPredictor` (a classical
-gray-world colour correction, no detections) so the whole web app can be built and
-tested before any network is trained. Later phases add BaselinePredictor
-(FUnIE-GAN + YOLOv8) and UniMambaPredictor behind the same interface.
+The backend only talks to `Predictor`. `StubPredictor` (a classical gray-world
+colour correction, no detections) let the whole web app be built and tested before any network
+was trained; `UniMambaPredictor` (app/inference/unimamba.py) serves the trained UniMamba behind
+the same interface (MODEL_BACKEND=unimamba).
 """
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
@@ -47,7 +47,13 @@ class StubPredictor(Predictor):
 
 @lru_cache
 def get_predictor() -> Predictor:
-    backend = get_settings().model_backend
+    settings = get_settings()
+    backend = settings.model_backend
     if backend == "stub":
         return StubPredictor()
-    raise NotImplementedError(f"Model backend '{backend}' is added in a later phase")
+    if backend == "unimamba":
+        from app.inference.unimamba import UniMambaPredictor
+        from app.config import BACKEND_DIR
+        return UniMambaPredictor(settings.model_checkpoint or BACKEND_DIR / "models" / "unimamba_best.pt",
+                                 device=settings.model_device, conf=settings.model_conf)
+    raise ValueError(f"Unknown MODEL_BACKEND '{backend}': use 'stub' or 'unimamba'")

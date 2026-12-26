@@ -17,7 +17,7 @@ services:
     environment:
       DATABASE_URL: postgresql://${POSTGRES_USER:-hydrolens}:${POSTGRES_PASSWORD:-hydrolens}@db:5432/${POSTGRES_DB:-hydrolens_db}
       JWT_SECRET: ${JWT_SECRET:?set JWT_SECRET in backend/.env}
-      MODEL_BACKEND: ${MODEL_BACKEND:-stub}
+      MODEL_BACKEND: ${MODEL_BACKEND:-unimamba}   # "stub" = gray-world placeholder without the model
     volumes: [storage:/app/storage]
     depends_on: { db: { condition: service_healthy } }
     # API docs at http://localhost:8000/docs, reachable from this machine only, so nobody can

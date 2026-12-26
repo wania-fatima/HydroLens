@@ -61,10 +61,12 @@ class Settings(BaseSettings):
     # Storage for originals, enhanced outputs and thumbnails
     storage_dir: Path = BACKEND_DIR / "storage"
 
-    # Model serving: "stub" (no model, Phase 0), "baseline" (FUnIE-GAN + YOLOv8), "unimamba"
+    # Model serving: "stub" (gray-world placeholder, no detections) or "unimamba" (the trained model;
+    # checkpoint defaults to backend/models/unimamba_best.pt). SI-5: no YOLO at run time.
     model_backend: str = "stub"
     model_checkpoint: str | None = None
     model_device: str = "cpu"
+    model_conf: float = 0.25  # detections below this confidence are dropped
 
     cors_origins: list[str] = ["http://localhost:5173", "http://localhost:3000"]
 

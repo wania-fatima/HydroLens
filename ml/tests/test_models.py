@@ -71,3 +71,51 @@ def test_metrics_behave():
     assert 0 <= metrics.uciqe(img) <= 1.5
     out = metrics.all_metrics(noisy, img)
     assert set(out) == {"psnr", "ssim", "uiqm", "uciqe"}
+
+
+# ---------------------------------------------------------------- Mamba-2 (chunked SSD scan)
+from hydrolens_ml.models.backbone.mamba2 import Mamba2, segsum, segsum_from_cumsum, ssd_scan  # noqa: E402
+
+
+def ssd_step_by_step(x, log_a, b, c):
+    """h_t = exp(log_a_t) h_{t-1} + x_t b_t^T, y_t = h_t c_t, one step at a time (the definition)."""
+    h, out = torch.zeros(*x.shape[:1], *x.shape[2:], b.shape[-1]), []
+    for t in range(x.shape[1]):
+        h = torch.exp(log_a[:, t])[..., None, None] * h + x[:, t, ..., None] * b[:, t, None, None, :]
+        out.append((h * c[:, t, None, None, :]).sum(-1))
+    return torch.stack(out, 1)
+
+
+def test_ssd_scan_matches_step_by_step_reference():
+    torch.manual_seed(0)
+    x, log_a = torch.randn(2, 150, 3, 4), -torch.rand(2, 150, 3)
+    b, c = torch.randn(2, 150, 5), torch.randn(2, 150, 5)
+    ref = ssd_step_by_step(x, log_a, b, c)
+    for chunk in (7, 64, 150, 256):  # chunk size and padding must not change the result
+        assert torch.allclose(ssd_scan(x, log_a, b, c, chunk), ref, atol=1e-4)
+
+
+def test_segsum_forms_agree():
+    a = -torch.rand(3, 16)
+    assert torch.allclose(segsum(a).exp(), segsum_from_cumsum(a.cumsum(-1)).exp(), atol=1e-6)
+
+
+def test_mamba2_forward_backward_and_mamba_ssm_compatible_names():
+    m = Mamba2(d_model=64)
+    x = torch.randn(2, 100, 64, requires_grad=True)
+    y = m(x)
+    y.sum().backward()
+    assert y.shape == x.shape and torch.isfinite(x.grad).all()
+    expected = {"A_log", "D", "dt_bias", "conv1d.bias", "conv1d.weight", "in_proj.weight", "norm.weight",
+                "out_proj.weight"}
+    assert set(m.state_dict()) == expected  # same keys as mamba_ssm.Mamba2 -> weights interchangeable
+
+
+def test_mamba2_is_causal():
+    torch.manual_seed(0)
+    m = Mamba2(d_model=64).eval()
+    x = torch.randn(1, 90, 64)
+    x2 = x.clone()
+    x2[:, 70:] += 1.0  # change only the future
+    with torch.no_grad():
+        assert torch.allclose(m(x)[:, :70], m(x2)[:, :70], atol=1e-5)
