@@ -4,10 +4,10 @@ import json
 import numpy as np
 import pytest
 import torch
-import yaml
 from PIL import Image
 
-pytest.importorskip("ultralytics")
+pytest.importorskip("ultralytics")   # before yaml: CI's CPU job has neither (ultralytics brings PyYAML)
+import yaml  # noqa: E402
 
 from hydrolens_ml import paths  # noqa: E402
 from hydrolens_ml.models.enhancement.funie_gan import FUnIEGenerator  # noqa: E402

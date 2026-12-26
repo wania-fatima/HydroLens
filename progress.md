@@ -1013,3 +1013,4 @@ Fine-tuning from best.pt needs a new `--init` option (train_unimamba.py only res
   88/85/76%...), 0.75 s, model `unimamba-epoch81`; UIEB 10139 (manatee) -> no detections, haze removed.
   Real test photos for the demo copied to Downloads/HydroLens demo files/5_real_underwater_photos.
   Note: detections at 0.25-0.40 include some false positives on dark rock holes; raise MODEL_CONF if wanted.
+  CI fix: ml/tests/test_cascade.py imported yaml before skipping without ultralytics (CI's CPU job has no PyYAML -> collection error). Clean CI-like venv: 43 passed, 3 skipped.
